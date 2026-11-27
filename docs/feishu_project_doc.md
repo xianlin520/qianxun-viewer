@@ -145,8 +145,10 @@ Windows 桌面图片查看器 · 版本 v1.7.3 · 免安装
 
 Windows 10/11 x64，不需要装 Python。
 
-- **单文件版** `QianXunViewer-v1.7.3.exe`：一个文件，拷到哪都能跑，首次启动稍慢
-- **目录版** `QianXunViewer-v1.7.3-win64.zip`：解压即用，启动更快
+- **单文件版** `QianXunViewer-v1.8.1.exe`：一个文件，拷到哪都能跑，首次启动稍慢
+
+从 1.8.1 起只发布单文件版。仓库附件额度 1 GB，每版 104 MB 的 zip 撑不了几轮；
+1.7.3 及更早版本的 zip 仍可下载。
 
 下载地址：[Gitee Releases](https://gitee.com/qianxun-cloud/qianxun-viewer/releases)
 

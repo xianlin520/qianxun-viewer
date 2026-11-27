@@ -30,27 +30,14 @@ echo "===== 版本 $VER ====="
 
 rm -rf dist-build
 
-echo "===== 1/2 onefile ====="
+echo "===== 构建 onefile ====="
 QX_ONEFILE=1 "$PIC" --noconfirm --distpath dist-build --workpath build QianXunViewer.spec 2>&1 | tail -3
 cp dist-build/QianXunViewer.exe "dist/QianXunViewer-v$VER.exe"
 ls -l "dist/QianXunViewer-v$VER.exe"
 
-echo "===== 2/2 onedir ====="
-"$PIC" --noconfirm --distpath dist-build --workpath build QianXunViewer.spec 2>&1 | tail -3
-"$PY" - "$VER" <<'PY'
-import sys, zipfile, pathlib
-ver = sys.argv[1]
-src = pathlib.Path("dist-build/QianXunViewer")
-out = pathlib.Path(f"dist/QianXunViewer-v{ver}-win64.zip")
-if out.exists():
-    out.unlink()
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    for f in sorted(src.rglob("*")):
-        if f.is_file():
-            z.write(f, f.relative_to(src.parent))
-print("zip:", out, f"{out.stat().st_size/1e6:.1f} MB")
-PY
-
+# 2026-11-27 起不再发布 zip：仓库附件 1GB 额度撑不住每版 104MB，
+# onedir 打包只为做 zip，这里整段跳过，省下约两分钟构建时间。
+# 需要时手工跑一次 spec 的 onedir 分支即可。
 echo "===== 尝试更新快捷方式指向的 dist/QianXunViewer.exe ====="
 if cp "dist/QianXunViewer-v$VER.exe" dist/QianXunViewer.exe 2>/dev/null; then
   echo "已更新（程序当时未在运行）"
@@ -59,4 +46,4 @@ else
 fi
 
 echo "===== 完成 ====="
-ls -l "dist/QianXunViewer-v$VER.exe" "dist/QianXunViewer-v$VER-win64.zip"
+ls -l "dist/QianXunViewer-v$VER.exe" dist/QianXunViewer.exe
