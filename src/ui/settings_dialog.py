@@ -7,6 +7,8 @@ from __future__ import annotations
 from . import theme
 from .async_call import AsyncCaller
 
+from PySide6.QtCore import Qt
+
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QMessageBox, QPushButton, QSpinBox,
@@ -32,6 +34,25 @@ class SettingsDialog(QDialog):
         self.cmb_theme.setCurrentIndex(max(0, self.cmb_theme.findData(settings.theme)))
         self.cmb_theme.currentIndexChanged.connect(self._on_theme_changed)
         form.addRow("外观", self.cmb_theme)
+
+        # 大图缩放画质：三档，互斥。默认「平滑」修掉了放大后满屏硬边色块，
+        # 「像素锐利」留给要核对细节的场景，「高质量重采样」最锐利但更吃 CPU。
+        from . import zoom_filter
+        self.cmb_zoom = QComboBox()
+        for mode in zoom_filter.MODES:
+            self.cmb_zoom.addItem(zoom_filter.MODE_LABELS[mode], mode)
+            self.cmb_zoom.setItemData(self.cmb_zoom.count() - 1,
+                                      zoom_filter.MODE_HINTS[mode],
+                                      Qt.ItemDataRole.ToolTipRole)
+        self.cmb_zoom.setCurrentIndex(max(0, self.cmb_zoom.findData(
+            zoom_filter.normalize_mode(settings.zoom_filter))))
+        form.addRow("大图缩放画质", self.cmb_zoom)
+        self.lbl_zoom = QLabel()
+        self.lbl_zoom.setWordWrap(True)
+        self.lbl_zoom.setStyleSheet(theme.muted())
+        form.addRow("", self.lbl_zoom)
+        self.cmb_zoom.currentIndexChanged.connect(self._on_zoom_filter_changed)
+        self._on_zoom_filter_changed()
         self.spin_dup = QSpinBox()
         self.spin_dup.setRange(0, 12)
         self.spin_dup.setValue(settings.dup_threshold)
@@ -126,6 +147,12 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+
+    def _on_zoom_filter_changed(self) -> None:
+        """画质说明跟着选择变：三档差别写在界面上，省得靠猜。"""
+        from . import zoom_filter
+        mode = self.cmb_zoom.currentData()
+        self.lbl_zoom.setText(zoom_filter.MODE_HINTS.get(mode, ""))
 
     def _on_theme_changed(self) -> None:
         """切换外观：立刻落库并重绘。取消对话框也不回滚，所见即所得。"""
@@ -243,6 +270,7 @@ class SettingsDialog(QDialog):
         self.settings.server_base = self.edit_srv.text().strip()
         self.settings.server_secret = self.edit_srv_secret.text().strip()
         self.settings.check_updates = self.chk_update.isChecked()
+        self.settings.zoom_filter = self.cmb_zoom.currentData()
         # 隐私开关放最后：确认被拒绝时整轮不保存，避免「一半改了」
         if not self._confirm_online():
             return

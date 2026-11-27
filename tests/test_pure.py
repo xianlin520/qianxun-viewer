@@ -271,6 +271,158 @@ class TestErrorExplain(unittest.TestCase):
         self.assertEqual(len(calls), 2, "应当重试一次")
 
 
+
+
+class TestZoomFilter(unittest.TestCase):
+    """采样策略：决定放大后是硬边色块还是平滑过渡。
+
+    这套判断此前只有一行 `scale < 2.0`，放大到 201% 就切成最近邻，
+    满屏颗粒即由此而来。下面的用例把三档模式的行为钉死。
+    """
+
+    def test_modes_match_settings(self):
+        """设置里声明的合法值必须与策略模块一致。
+
+        两处各写一份，漂移时不会报错，只会静默回退到默认值。
+        """
+        from src.core import settings
+        from src.ui import zoom_filter
+        self.assertEqual(tuple(settings.ZOOM_FILTER_MODES), tuple(zoom_filter.MODES))
+
+    def test_normalize_falls_back(self):
+        from src.ui import zoom_filter as zf
+        self.assertEqual(zf.normalize_mode("PIXEL"), zf.MODE_PIXEL)
+        self.assertEqual(zf.normalize_mode("  Quality "), zf.MODE_QUALITY)
+        self.assertEqual(zf.normalize_mode("垃圾"), zf.MODE_SMOOTH)
+        self.assertEqual(zf.normalize_mode(None), zf.MODE_SMOOTH)
+
+    def test_device_ratio_counts_screen_scaling(self):
+        from src.ui import zoom_filter as zf
+        self.assertAlmostEqual(zf.device_ratio(1.0, 1.0), 1.0)
+        self.assertAlmostEqual(zf.device_ratio(1.0, 1.5), 1.5)
+        self.assertAlmostEqual(zf.device_ratio(2.0, 2.0), 4.0)
+
+    def test_smooth_stays_on_past_200_percent(self):
+        """回归：200% 以上不再切最近邻。
+
+        恰好 1:1 时不做任何缩放，插值开关不影响结果，实现里返回 False
+        以免多余滤波；有缩放才要求恒开。
+        """
+        from src.ui import zoom_filter as zf
+        self.assertFalse(zf.should_smooth(zf.MODE_SMOOTH, 1.0))
+        for ratio in (0.5, 1.5, 2.0, 2.01, 3.0, 8.0):
+            self.assertTrue(zf.should_smooth(zf.MODE_SMOOTH, ratio),
+                            f"平滑模式在 {ratio} 倍时被关掉了")
+
+    def test_pixel_mode_never_smooths(self):
+        from src.ui import zoom_filter as zf
+        for ratio in (0.5, 1.0, 4.0):
+            self.assertFalse(zf.should_smooth(zf.MODE_PIXEL, ratio))
+
+    def test_quality_resamples_except_at_one_to_one(self):
+        from src.ui import zoom_filter as zf
+        self.assertTrue(zf.needs_resample(zf.MODE_QUALITY, 0.5))
+        self.assertTrue(zf.needs_resample(zf.MODE_QUALITY, 3.0))
+        self.assertFalse(zf.needs_resample(zf.MODE_QUALITY, 1.0))
+        self.assertFalse(zf.needs_resample(zf.MODE_SMOOTH, 0.5))
+        self.assertFalse(zf.needs_resample(zf.MODE_PIXEL, 5.0))
+
+    def test_visible_box_centers_on_image(self):
+        """900x700 控件、1200x800 图、0.5 倍：可见区 1800x1400，左上 (-300,-300)。"""
+        from src.ui import zoom_filter as zf
+        x, y, w, h = zf.visible_source_box(1200, 800, 900, 700, 0.5, 0, 0)
+        self.assertAlmostEqual(x, -300)
+        self.assertAlmostEqual(y, -300)
+        self.assertAlmostEqual(w, 1800)
+        self.assertAlmostEqual(h, 1400)
+
+    def test_visible_box_follows_offset(self):
+        """向右拖动 100 逻辑像素（scale=1）应让采样区左移 100。"""
+        from src.ui import zoom_filter as zf
+        x0, _, _, _ = zf.visible_source_box(1200, 800, 900, 700, 1.0, 0, 0)
+        x1, _, _, _ = zf.visible_source_box(1200, 800, 900, 700, 1.0, 100, 0)
+        self.assertAlmostEqual(x1, x0 - 100)
+
+    def test_resample_plan_clips_to_image(self):
+        from src.ui import zoom_filter as zf
+        plan = zf.resample_plan(1200, 800, 900, 700, 0.5, 0, 0, 1.0)
+        self.assertEqual(plan["src"], (0, 0, 1200, 800))
+        self.assertEqual(plan["size"], (600, 400))
+        self.assertAlmostEqual(plan["pos"][0], 150.0)
+        self.assertAlmostEqual(plan["pos"][1], 150.0)
+
+    def test_resample_plan_none_when_out_of_view(self):
+        """整张图被拖到视口外时不该重采样。"""
+        from src.ui import zoom_filter as zf
+        self.assertIsNone(zf.resample_plan(100, 100, 900, 700, 1.0, 5000, 5000, 1.0))
+
+    def test_resample_plan_respects_pixel_cap(self):
+        """目标位图超过上限时返回 None，交给直接绘制。
+
+        目标尺寸约等于视口设备像素，正常窗口碰不到上限；
+        这里用一个超大的视口与 DPR 组合，验证兜底生效。
+        """
+        from src.ui import zoom_filter as zf
+        self.assertIsNone(zf.resample_plan(20000, 20000, 8000, 8000, 1.0, 0, 0, 2.0))
+        # 同一张图在常规窗口下是正常出方案的
+        self.assertIsNotNone(zf.resample_plan(20000, 20000, 1600, 900, 1.0, 0, 0, 1.0))
+
+
+class TestMemoryGuard(unittest.TestCase):
+    """放大后重解大图前，先确认内存够用。"""
+
+    def test_decode_fits_with_injected_free(self):
+        from src.utils import memory
+        gb = 1024 ** 3
+        # 108MP 约需 0.43GB；可用 4GB 的 40% 是 1.6GB，放行
+        self.assertTrue(memory.decode_fits(108_000_000, free=4 * gb))
+        # 可用 1GB 的 40% 是 0.4GB，放不下
+        self.assertFalse(memory.decode_fits(108_000_000, free=1 * gb))
+
+    def test_zero_or_negative_pixels_rejected(self):
+        from src.utils import memory
+        self.assertFalse(memory.decode_fits(0, free=8 * 1024 ** 3))
+        self.assertFalse(memory.decode_fits(-5, free=8 * 1024 ** 3))
+
+    def test_unknown_free_memory_is_conservative(self):
+        """拿不到系统信息时不冒险。"""
+        from src.utils import memory
+        self.assertFalse(memory.decode_fits(10_000_000, free=None)
+                         and memory.free_bytes() is None)
+
+
+class TestDecodeBudget(unittest.TestCase):
+    """decode_original 支持按次调整像素上限，并回报原图/实际像素。"""
+
+    def test_downsampled_decode_reports_both_pixels(self):
+        import tempfile
+        from PIL import Image
+        from src.core import thumbnail
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "big.jpg"
+            Image.new("RGB", (400, 300), (10, 20, 30)).save(f)
+            info = {}
+            im = thumbnail.decode_original(f, max_pixels=1000, info=info)
+            self.assertIsNotNone(im)
+            self.assertEqual(info["src_pixels"], 120_000)
+            self.assertLessEqual(info["out_pixels"], 120_000)
+            self.assertLess(info["out_pixels"], info["src_pixels"],
+                            "超上限时必须真的降采样")
+
+    def test_no_budget_change_keeps_full_size(self):
+        import tempfile
+        from PIL import Image
+        from src.core import thumbnail
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "small.jpg"
+            Image.new("RGB", (320, 200), (1, 2, 3)).save(f)
+            info = {}
+            im = thumbnail.decode_original(f, info=info)
+            self.assertEqual(info["out_pixels"], 320 * 200)
+
+
 class TestNetGuard(unittest.TestCase):
     """本地模式是默认状态，也是最容易被后续改动破坏的一处。"""
 

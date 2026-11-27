@@ -100,6 +100,17 @@ def _strip(v) -> str:
     return (v or "").strip()
 
 
+#: 大图缩放的采样模式。合法值与 src/ui/zoom_filter.py 的 MODES 一致，
+#: 用例 test_zoom_modes_match 锁住两处：核心层不反向依赖 UI 层，
+#: 但也不允许两边各写一份后悄悄漂移。
+ZOOM_FILTER_MODES = ("smooth", "pixel", "quality")
+
+
+def _zoom_filter(v) -> str:
+    text = (v or "").strip().lower()
+    return text if text in ZOOM_FILTER_MODES else "smooth"
+
+
 class AppSettings:
     # ---- 目录与视图 ----
     default_open_dir = _Field("")
@@ -107,6 +118,8 @@ class AppSettings:
     view_mode = _Field("scroll")
     theme = _Field("dark", normalize=lambda v: (v or "dark").strip().lower())
     sort_mode = _Field("random")
+    # 大图放大时的采样方式：smooth 恒平滑，pixel 不做插值，quality 走视口重采样
+    zoom_filter = _Field("smooth", normalize=_zoom_filter)
     thumb_size = _Field(180, kind="int")
     last_dir = _Field("")
     last_page = _Field(0, kind="int")

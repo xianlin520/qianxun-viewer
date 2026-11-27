@@ -4,14 +4,22 @@
 """大图浏览器：全屏覆盖层。滚轮缩放(1%~800%) / 拖拽平移 / ←→ 切换 / Esc 返回 / F 收藏。
 
 先显示 512 档缓存图，DecodeWorker 后台解码原图完成后无缝替换。
+占位期间放大，画面是 512 档撑出来的，界面会标「预览中」，
+同时把原图解码提到队首，避免用户误以为原图就这么糊。
+
+缩放采样按 zoom_filter 的三档策略：平滑 / 像素锐利 / 高质量重采样。
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QPushButton, QWidget
+
+from ..core import thumbnail
+from ..utils import memory
 from .input import wheel_steps
 from . import theme
+from . import zoom_filter
 
 
 class ViewerOverlay(QWidget):
@@ -30,6 +38,27 @@ class ViewerOverlay(QWidget):
         self.setMouseTracking(True)
         self._user_zoomed = False
         self._rotate = 0
+        # 当前显示的是不是占位缩略图。放大时据此决定要不要标「预览中」、
+        # 要不要把原图解码提前。
+        self._preview = True
+        # 高质量模式的重采样结果：(策略键, QImage, 绘制位置)
+        self._resample = None
+        self._resample_key = None
+        # 防抖：缩放/拖动过程中先画快路径，停手后再重采样，避免每帧都算
+        self._resample_timer = QTimer(self)
+        self._resample_timer.setSingleShot(True)
+        self._resample_timer.setInterval(90)
+        self._resample_timer.timeout.connect(self._do_resample)
+        # 已经为哪张图申请过「提高解码上限」，避免反复重解
+        self._upgraded: set[str] = set()
+        # 重采样固定在后台跑：单任务串行，新的请求覆盖旧的
+        self._resample_pool = QThreadPool(self)
+        self._resample_pool.setMaxThreadCount(1)
+        self._resample_jobs: dict[str, tuple] = {}   # token -> (key, 绘制位置)
+        self._resample_pending: str | None = None
+        # 必须在算完之前持有 worker 的强引用：QRunnable 被回收会连带
+        # 信号对象消失，表现为「回调永远不来」
+        self._resample_workers: set = set()
         # 可见的操作按钮：上一张 / 下一张 / 旋转 / 退出
         self._btn_prev = QPushButton("‹", self)
         self._btn_next = QPushButton("›", self)
@@ -77,6 +106,11 @@ class ViewerOverlay(QWidget):
         self._index = max(0, min(index, len(items) - 1))
         item = items[self._index]
         self._pix = self.controller.fast_pixmap(item)   # 先 512 档缓存
+        # 缓存可能缺档；拿到空位图也算占位状态，等解码结果替换
+        self._preview = True
+        self._resample = None
+        self._resample_key = None
+        self._resample_timer.stop()
         self._user_zoomed = False
         self._rotate = 0
         # 适应窗口但不放大超过 100%，避免小缓存图导致原图被拉得过大
@@ -86,7 +120,8 @@ class ViewerOverlay(QWidget):
         # 解码前各判一次，直接退出，不再白算一张全分辨率图
         self.controller.request_decode(
             item, self._on_decoded,
-            should_cancel=lambda: (not self.isVisible()) or self._current_path() != str(item.path))
+            should_cancel=lambda: (not self.isVisible()) or self._current_path() != str(item.path),
+            priority=5)
         for d in (-1, 1):                                # 预加载前后各 1 张
             ni = self._index + d
             if 0 <= ni < len(items):
@@ -140,30 +175,186 @@ class ViewerOverlay(QWidget):
         cur = items[self._index]
         if str(cur.path) == path_str:
             self._pix = QPixmap.fromImage(qimg)
+            self._preview = False
+            # 换图后旧的采样结果作废，否则画的是上一张的内容
+            self._resample = None
+            self._resample_key = None
             if not self._user_zoomed:
                 # 原图到达后按原图重新适应（仍不超 100%）
                 self._scale = min(self._fit_scale(), 1.0)
                 self._offset = QPointF(0, 0)
             self.update()
 
+    def _maybe_upgrade_decode(self) -> None:
+        """放大后若原图曾被降采样，按真实分辨率重解一次。
+
+        只对「用户真的在放大看」的那一张做，且先过内存判据。
+        超上限的大图（全景、扫描件）原本只能看到降采样结果，
+        这里把细节补回来；内存不够就保持降采样，不冒险。
+        """
+        ctl = self.controller
+        if ctl is None or self._pix.isNull():
+            return
+        path = self._current_path()
+        if not path or path in self._upgraded:
+            return
+        src, out = ctl.last_decoded_pixels.get(path, (0, 0))
+        if not src or not out or src <= out:
+            return                      # 没降采样过，或还没解出来
+        if zoom_filter.device_ratio(self._scale, self._dpr()) < 1.05:
+            return                      # 还没放大，全分辨率没有收益
+        if not memory.decode_fits(src):
+            return                      # 内存不够，留在降采样版本
+        self._upgraded.add(path)
+        items = ctl.view_items
+        if not (0 <= self._index < len(items)):
+            return
+        ctl.request_decode(
+            items[self._index], self._on_decoded,
+            should_cancel=lambda: (not self.isVisible()) or self._current_path() != path,
+            max_pixels=src, priority=10)
+
     # ---------------- 绘制 ----------------
+    def _filter_mode(self) -> str:
+        """当前采样模式。控制器可能为空（离屏构造/用例），退回默认值。"""
+        ctl = self.controller
+        settings = getattr(ctl, "settings", None) if ctl is not None else None
+        if settings is None:
+            return zoom_filter.MODE_SMOOTH
+        return zoom_filter.normalize_mode(getattr(settings, "zoom_filter", None))
+
+    def _dpr(self) -> float:
+        dpr = self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0
+        return dpr if dpr and dpr > 0 else 1.0
+
+    def _resample_plan_now(self):
+        """按当前状态算重采样方案；不满足条件返回 None。"""
+        if self._pix.isNull() or self._rotate % 360 != 0:
+            # 旋转后要重算坐标，收益不抵复杂度，走直接绘制
+            return None
+        mode = self._filter_mode()
+        ratio = zoom_filter.device_ratio(self._scale, self._dpr())
+        if not zoom_filter.needs_resample(mode, ratio):
+            return None
+        plan = zoom_filter.resample_plan(
+            self._pix.width(), self._pix.height(), self.width(), self.height(),
+            self._scale, self._offset.x(), self._offset.y(), self._dpr())
+        if plan is None:
+            return None
+        key = (self._current_path(), round(self._scale, 4),
+               round(self._offset.x(), 1), round(self._offset.y(), 1),
+               self.width(), self.height(), plan["src"], plan["size"])
+        return key, plan
+
+    def _schedule_resample(self) -> None:
+        """安排一次重采样。已经在算同一套参数时不重复排。"""
+        current = self._resample_plan_now()
+        if current is None:
+            return
+        key, _plan = current
+        if key == self._resample_key:
+            return                     # 已有同参数结果，画的时候直接用
+        if not self._resample_timer.isActive():
+            self._resample_timer.start()
+
+    def _do_resample(self) -> None:
+        """把重采样排进后台线程。
+
+        只处理可见区域，代价与窗口大小成正比，与原图多大无关。
+        实测 4000x3000 缩到 1600x900 约 190ms，因此不能放在绘制里同步做。
+        """
+        current = self._resample_plan_now()
+        if current is None:
+            return
+        key, plan = current
+        if key == self._resample_key:
+            return                        # 已有同参数结果
+        token = str(hash(key))
+        if token == self._resample_pending:
+            return                        # 同一份已经在算
+        from ..workers.workers import ResampleWorker
+        worker = ResampleWorker(self._current_path(), plan["src"], plan["size"],
+                                token, self._dpr())
+        self._resample_jobs[token] = (key, plan["pos"])
+        self._resample_pending = token
+        self._resample_workers.add(worker)
+        worker.signals.done.connect(self._on_resampled)
+        worker.signals.failed.connect(self._on_resample_failed)
+        self._resample_pool.start(worker)
+
+    def _on_resampled(self, token: str, qimg) -> None:
+        job = self._resample_jobs.pop(token, None)
+        self._resample_workers = {w for w in self._resample_workers
+                                  if getattr(w, "token", None) != token}
+        if token == self._resample_pending:
+            self._resample_pending = None
+        if job is None or not self.isVisible():
+            return                        # 已关闭或早已过期
+        key, pos = job
+        current = self._resample_plan_now()
+        if current is None or current[0] != key:
+            return                        # 用户已经缩放/拖到别处，丢弃
+        self._resample = (qimg, pos)
+        self._resample_key = key
+        self.update()
+
+    def _on_resample_failed(self, token: str) -> None:
+        self._resample_jobs.pop(token, None)
+        self._resample_workers = {w for w in self._resample_workers
+                                  if getattr(w, "token", None) != token}
+        if token == self._resample_pending:
+            self._resample_pending = None
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
+        # p.end() 放在 finally：绘制途中任何异常（例如条目缺字段）都会让
+        # QPainter 悬空，Qt 随后报「active painter」，整个控件持续画不出来。
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p) -> None:
         p.fillRect(self.rect(), QColor(theme.BG_VIEWER))
+        mode = self._filter_mode()
+        ratio = zoom_filter.device_ratio(self._scale, self._dpr())
         if not self._pix.isNull():
-            p.translate(QPointF(self.rect().center()) + self._offset)
-            p.scale(self._scale, self._scale)
-            if self._rotate:
-                p.rotate(self._rotate)
-            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._scale < 2.0)
-            p.drawPixmap(QPoint(-self._pix.width() // 2, -self._pix.height() // 2), self._pix)
-            p.resetTransform()
-        if 0 <= self._index < len(self.controller.view_items):
-            item = self.controller.view_items[self._index]
-            star = "  ★" if item.favorite else ""
-            text = (f"{item.path.name}{star}    "
-                    f"{self._index + 1}/{len(self.controller.view_items)}    "
-                    f"缩放 {self._scale * 100:.0f}%")
+            drawn_resampled = False
+            if self._resample is not None:
+                # 重采样结果与当前参数匹配才用，否则画快路径（避免错位）
+                current = self._resample_plan_now()
+                if current is not None and current[0] == self._resample_key:
+                    qimg, pos = self._resample
+                    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+                    p.drawImage(QPointF(pos[0], pos[1]), qimg)
+                    drawn_resampled = True
+            if not drawn_resampled:
+                p.translate(QPointF(self.rect().center()) + self._offset)
+                p.scale(self._scale, self._scale)
+                if self._rotate:
+                    p.rotate(self._rotate)
+                # 是否平滑由模式与「一个源像素占几个设备像素」共同决定，
+                # 不再一刀切在 200%：那正是放大后出现硬边色块的来源
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
+                                zoom_filter.should_smooth(mode, ratio))
+                p.drawPixmap(QPoint(-self._pix.width() // 2, -self._pix.height() // 2), self._pix)
+                p.resetTransform()
+                if zoom_filter.needs_resample(mode, ratio):
+                    self._schedule_resample()
+        try:
+            items = self.controller.view_items
+        except Exception:
+            items = []
+        if 0 <= self._index < len(items):
+            item = items[self._index]
+            star = "  ★" if getattr(item, "favorite", False) else ""
+            # 占位期放大时明确写出来：此时画面来自 512 档缓存，
+            # 颗粒感是缩略图撑出来的，与文件本身无关
+            preview = "    预览中" if self._preview and ratio > 1.05 else ""
+            name = getattr(getattr(item, "path", None), "name", "")
+            text = (f"{name}{star}    "
+                    f"{self._index + 1}/{len(items)}    "
+                    f"缩放 {self._scale * 100:.0f}%{preview}")
             # 先在文字下方铺一条半透明黑底：浅色/白色图片上纯白字几乎看不清
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(text)
@@ -171,7 +362,6 @@ class ViewerOverlay(QWidget):
                        QColor(theme.HUD_BG))
             p.setPen(QColor(theme.FG_PRIMARY))
             p.drawText(12, 24, text)
-        p.end()
 
     # ---------------- 交互 ----------------
     def wheelEvent(self, e) -> None:
@@ -200,6 +390,7 @@ class ViewerOverlay(QWidget):
         self._offset = mouse - center - world * new_scale
         self._scale = new_scale
         self._user_zoomed = True
+        self._maybe_upgrade_decode()     # 放大到需要细节时，补一次全分辨率解码
         self.update()
 
     def mousePressEvent(self, e) -> None:
@@ -247,6 +438,7 @@ class ViewerOverlay(QWidget):
         self._scale = max(self.MIN_SCALE, min(self.MAX_SCALE, target))
         self._offset = QPointF(0, 0)
         self._user_zoomed = True
+        self._maybe_upgrade_decode()
         self.update()
 
     def close_overlay(self) -> None:

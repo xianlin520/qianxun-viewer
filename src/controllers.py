@@ -135,6 +135,8 @@ class LibraryController(QObject):
         self._fav_pool = QThreadPool(self)
         self._fav_pool.setMaxThreadCount(1)   # 串行，保证推送顺序
         self._fav_syncing = False
+        #: 路径 -> (原图像素, 实际解出像素)。放大时据此判断要不要重解
+        self.last_decoded_pixels: dict[str, tuple[int, int]] = {}
         self._rkey_cache: dict[str, str] = {}
         self._rkey_cache_tag = None
         self.share_blocked = False   # 是否因“阻止公共访问”失败（可降级签名外链）
@@ -875,20 +877,30 @@ class LibraryController(QObject):
     def item_by_path(self, path_str: str):
         return self._by_path.get(path_str)
 
-    def request_decode(self, item, callback, should_cancel=None) -> None:
+    def request_decode(self, item, callback, should_cancel=None,
+                       max_pixels: int | None = None, priority: int = 0) -> None:
         """解码一张原图。
 
         should_cancel：调用方给的额外取消判据（例如「用户已经翻页了」）。
         解码是整条链上最贵的一步，仅靠控制器级的全局标志挡不住
         已经被取代但仍排在队里的请求。
+        max_pixels：本次允许的解码像素上限（放大看细节时提高）。
+        priority：线程池优先级。当前正在看的图给正数，预加载给 0，
+        翻页快的时候能让新图插到预加载前面。
         """
         w = DecodeWorker(item, is_cancelled=should_cancel or self.is_cancelled,
-                         oss=self.oss if item.remote_key else None)
+                         oss=self.oss if item.remote_key else None,
+                         max_pixels=max_pixels)
         if callback is not None:
+            # 记录「原图多少像素、实际解出多少像素」，视图层据此判断
+            # 这张是否被降采样过；必须挂在用户回调之前，回调里才读得到。
+            def _record(path_str, qimg, _w=w):
+                self.last_decoded_pixels[path_str] = _w.pixels
+            w.signals.ready.connect(_record)
             w.signals.ready.connect(callback)
         w.signals.failed.connect(lambda p, m: self.status.emit(f"原图解码失败：{m}", 3000))
         self._track(w)
-        self.pool.start(w)
+        self.pool.start(w, max(0, int(priority)))
 
     # ---------------- 查重 ----------------
     def find_duplicates(self, show_dialog: bool = True) -> None:

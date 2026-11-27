@@ -127,20 +127,32 @@ def generate(image_root: Path, item, size: int, with_phash: bool = False):
     return None, ""
 
 
-def decode_original(path: Path) -> Image.Image | None:
-    """解码原图；超像素上限时降采样解码。失败返回 None（含退避重试）。"""
+def decode_original(path: Path, max_pixels: int | None = None,
+                    info: dict | None = None) -> Image.Image | None:
+    """解码原图；超像素上限时降采样解码。失败返回 None（含退避重试）。
+
+    max_pixels：本次允许的解码像素上限。默认走全局上限；放大看细节时
+    调用方可以在确认内存够用后调高，让超大图按真实分辨率解出来。
+    info：可选的出参字典，解码成功后填 src_pixels 与 out_pixels。
+    调用方据此判断这张是否被降采样过、需不需要在放大时重解。
+    """
+    budget = MAX_DECODE_PIXELS if not max_pixels else max(1, int(max_pixels))
     for i in range(3):
         try:
             with Image.open(path) as im:
                 w, h = im.size
-                if w * h > MAX_DECODE_PIXELS:
-                    k = (w * h / MAX_DECODE_PIXELS) ** 0.5
+                if w * h > budget:
+                    k = (w * h / budget) ** 0.5
                     try:
                         im.draft("RGB", (max(1, int(w / k)), max(1, int(h / k))))
                     except Exception:
                         pass
                 im = ImageOps.exif_transpose(im) or im
-                return im.convert("RGB")
+                out = im.convert("RGB")
+                if info is not None:
+                    info["src_pixels"] = w * h
+                    info["out_pixels"] = out.width * out.height
+                return out
         except Exception:
             if i < 2:
                 time.sleep(0.3 * (i + 1))

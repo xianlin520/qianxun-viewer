@@ -92,17 +92,98 @@ class ThumbWorker(QRunnable):
             _emit(self.signals.failed, str(self.item.path), self.size)
 
 
+class ResampleSignals(QObject):
+    done = Signal(str, object)     # 任务标识, QImage
+    failed = Signal(str)
+
+
+class ResampleWorker(QRunnable):
+    """按可见区域重采样。
+
+    实测：4000x3000 的 JPEG 缩到 1600x900，读盘解码加 LANCZOS 约 190ms，
+    纯 LANCZOS 也要 140ms。这个量级放在 UI 线程就是肉眼可见的停顿，
+    因此固定跑在后台线程，结果用信号送回。
+
+    token 原样带回：调用方可能已经滚到别处，靠它判断结果是否过期。
+    """
+
+    def __init__(self, path: str, rect, size, token: str, dpr: float):
+        super().__init__()
+        self.path = path
+        self.rect = tuple(rect)        # (x, y, w, h) 原图坐标系
+        self.size = tuple(size)        # 目标设备像素尺寸
+        self.token = token
+        self.dpr = dpr
+        self.signals = ResampleSignals()
+
+    def run(self):
+        try:
+            from PIL import Image, ImageOps
+            x, y, w, h = self.rect
+            tw, th = self.size
+            with Image.open(self.path) as im:
+                ow, oh = im.size
+                # EXIF 带旋转时不能走 draft：坐标与显示的图对不上。
+                # 正常照片（方向 1）走快路径，少数旋转图退回完整解码。
+                orient = 1
+                try:
+                    orient = im.getexif().get(0x0112, 1) or 1
+                except Exception:
+                    pass
+                if orient not in (1, 0):
+                    im = ImageOps.exif_transpose(im) or im
+                    k = 1.0
+                else:
+                    k = 1.0
+                    # JPEG 解码级降采样。请求尺寸必须「不大于」目标的一半，
+                    # PIL 才会真的降：实测请求 3200 对 4000 宽的原图不生效，
+                    # 请求 1600 才降到 2000x1500。所以这里直接请求目标尺寸。
+                    if tw < ow:
+                        try:
+                            im.draft("RGB", (tw, th))
+                        except Exception:
+                            pass
+                        k = ow / max(1, im.width)
+                        # 缩放比例必须是整数倍才可靠，非整数说明 draft 未生效
+                        if k < 1.01:
+                            k = 1.0
+                im = im.convert("RGB")
+                # 裁剪框按 draft 后的实际尺寸折算，并夹到图内，
+                # 否则会裁到图外、补出黑边
+                bx0 = max(0, min(im.width - 1, int(round(x / k))))
+                by0 = max(0, min(im.height - 1, int(round(y / k))))
+                bx1 = max(bx0 + 1, min(im.width, int(round((x + w) / k))))
+                by1 = max(by0 + 1, min(im.height, int(round((y + h) / k))))
+                im = im.crop((bx0, by0, bx1, by1))
+                im = im.resize((tw, th), Image.Resampling.LANCZOS)
+                raw = im.tobytes("raw", "RGB")
+            qimg = QImage(raw, tw, th, tw * 3,
+                          QImage.Format.Format_RGB888).copy()
+            # 按设备像素出图，标记 DPR 后 1:1 落在屏幕上，不会再被拉一次
+            qimg.setDevicePixelRatio(self.dpr)
+        except Exception:
+            _emit(self.signals.failed, self.token)
+            return
+        _emit(self.signals.done, self.token, qimg)
+
+
 class DecodeSignals(QObject):
     ready = Signal(str, object)   # item 路径, QImage
     failed = Signal(str, str)
 
 
 class DecodeWorker(QRunnable):
-    def __init__(self, item, is_cancelled=None, oss=None):
+    def __init__(self, item, is_cancelled=None, oss=None, max_pixels=None):
         super().__init__()
         self.item = item
         self.is_cancelled = is_cancelled
         self.oss = oss
+        # 放大看细节时调用方会调高上限；None 表示用全局默认
+        self.max_pixels = max_pixels
+        #: 解码完成后填 (原图像素, 实际解出像素)。调用方据此判断
+        #: 这一张是否被降采样过，需不需要在放大时重解。
+        self.pixels = (0, 0)
+        self._info: dict = {}
         self.signals = DecodeSignals()
 
     def run(self):
@@ -122,7 +203,7 @@ class DecodeWorker(QRunnable):
             # 解码整幅原图是最贵的一步（108MP 图峰值 1.3GB），值得再判一次。
             if self.is_cancelled and self.is_cancelled():
                 return
-            im = thumbnail.decode_original(dest)
+            im = thumbnail.decode_original(dest, self.max_pixels, self._info)
             # 原图临时缓存无上限会一直涨（本机实测已 753MB），解码完做一次 LRU 淘汰
             try:
                 from ..core.oss_service import trim_originals
@@ -132,10 +213,13 @@ class DecodeWorker(QRunnable):
         else:
             if self.is_cancelled and self.is_cancelled():
                 return
-            im = thumbnail.decode_original(self.item.path)
+            im = thumbnail.decode_original(self.item.path, self.max_pixels,
+                                           self._info)
         if im is None:
             _emit(self.signals.failed, str(self.item.path), "解码失败或文件损坏")
             return
+        self.pixels = (int(self._info.get("src_pixels") or im.width * im.height),
+                       int(self._info.get("out_pixels") or im.width * im.height))
         data = im.tobytes("raw", "RGB")
         qimg = QImage(data, im.width, im.height, im.width * 3,
                       QImage.Format.Format_RGB888).copy()
