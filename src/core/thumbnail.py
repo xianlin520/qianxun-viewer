@@ -85,6 +85,26 @@ def phash_of_file(path: Path) -> str:
         return ""
 
 
+#: pHash 的统一取源档位。
+#: 缩略图按 256/512 分档存，phash 若跟着「请求了哪一档、缓存命中没命中」变，
+#: 同一张图的指纹就会飘。实测同一文件三种取法差 0~2 位，而查重阈值只有 4 位，
+#: 足以让「这台机器查得出重复、那台查不出」，上传去重也会反复重传。
+PHASH_TIER = 256
+
+
+def phash_for(image_root: Path, item) -> str:
+    """按固定档位取指纹：缺缓存就先造该档，再从缓存文件算。
+
+    与 generate 的 size/缓存状态解耦，保证同一文件永远得到同一个指纹。
+    """
+    fp = thumb_path(image_root, item, PHASH_TIER)
+    if not fp.exists():
+        generate(image_root, item, PHASH_TIER, False)
+    if not fp.exists():
+        return ""
+    return phash_of_file(fp)
+
+
 def generate(image_root: Path, item, size: int, with_phash: bool = False):
     """生成 size 档缩略图，返回 (缓存路径 | None, phash | '')。失败不抛异常。
 
@@ -92,7 +112,7 @@ def generate(image_root: Path, item, size: int, with_phash: bool = False):
     同一张图被多个 worker 同时请求时，不会出现读到半个 JPEG 的损坏缓存。"""
     out = thumb_path(image_root, item, size)
     if out.exists():
-        return out, (phash_of_file(out) if with_phash else "")
+        return out, (phash_for(image_root, item) if with_phash else "")
     for i in range(3):  # 慢速/网络介质退避重试，避免瞬时 IO 错误误判损坏
         tmp: Path | None = None
         try:
@@ -109,13 +129,13 @@ def generate(image_root: Path, item, size: int, with_phash: bool = False):
                         pass
                 im = ImageOps.exif_transpose(im) or im
                 im = im.convert("RGB")
-                ph = _phash_of(im) if with_phash else ""
+                # 指纹不再从这张临时位图算：它随 size 档与 draft 分辨率变化
                 im.thumbnail((size, size), Image.Resampling.LANCZOS)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 tmp = out.with_suffix(f".{os.getpid()}.{id(im) & 0xffff}.tmp")
                 im.save(tmp, "JPEG", quality=85)
             os.replace(tmp, out)
-            return out, ph
+            return out, (phash_for(image_root, item) if with_phash else "")
         except Exception:
             if tmp is not None:
                 try:

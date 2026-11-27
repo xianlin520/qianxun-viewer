@@ -79,8 +79,15 @@ def scan_batches(root: Path, batch_size: int = 64,
         raise FileNotFoundError(str(root))
     batch: list[ImageItem] = []
     errors = 0
+    # os.walk 默认 onerror=None：子目录无权限、网络盘断开时异常被直接丢弃，
+    # 该目录及其文件凭空消失而 errors 仍为 0，界面照样说「扫描完成」。
+    walk_errors = [0]
+
+    def _on_walk_error(_exc) -> None:
+        walk_errors[0] += 1
+
     with ThreadPoolExecutor(parallel) as ex:
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
             dirnames[:] = sorted(
                 d for d in dirnames
                 if d.lower() not in _SKIP_DIRS and not d.startswith(".")
@@ -97,5 +104,6 @@ def scan_batches(root: Path, batch_size: int = 64,
                 if len(batch) >= batch_size:
                     yield batch, errors
                     batch, errors = [], 0
-    if batch or errors:
-        yield batch, errors
+    if batch or errors or walk_errors[0]:
+        # 遍历失败也算错误，让界面能提示「这次没扫全」
+        yield batch, errors + walk_errors[0]

@@ -258,6 +258,12 @@ class SettingsDialog(QDialog):
         return r == QMessageBox.StandardButton.Yes
 
     def accept(self) -> None:
+        # 先问隐私开关：确认被拒绝时整轮不保存。
+        # 此前 12 个字段在确认之前就写进 settings，虽然对话框不关闭，
+        # 但关闭程序时 closeEvent 的 sync() 会把它们落盘——正是注释想避免的
+        # 「一半改了」。落库顺序因此必须挪到确认之后。
+        if not self._confirm_online():
+            return
         self.settings.default_open_dir = self.edit_open.text().strip()
         self.settings.default_save_dir = self.edit_save.text().strip()
         self.settings.dup_threshold = self.spin_dup.value()
@@ -271,8 +277,6 @@ class SettingsDialog(QDialog):
         self.settings.server_secret = self.edit_srv_secret.text().strip()
         self.settings.check_updates = self.chk_update.isChecked()
         self.settings.zoom_filter = self.cmb_zoom.currentData()
-        # 隐私开关放最后：确认被拒绝时整轮不保存，避免「一半改了」
-        if not self._confirm_online():
-            return
         self.settings.local_only = self.chk_local_only.isChecked()
+        self.settings.sync()          # 点确定即落盘，进程被强杀也不丢
         super().accept()

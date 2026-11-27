@@ -19,7 +19,9 @@
 import { verifyRequest } from "./auth.js";
 import { handleShortLink } from "./proxy.js";
 import { tooManyRequests, probe as rlProbe } from "./ratelimit.js";
+import { pruneNonces, BODY_MAX_BYTES } from "./auth.js";
 import {
+  parseExpiresAt,
   createShare,
   listShares,
   revokeShare,
@@ -44,10 +46,31 @@ function err(status, code, message) {
   return json({ ok: false, error: code, message }, status);
 }
 
-/** 统一读 JSON 体；解析失败直接给出 400 响应 */
+/** 请求体上限。favorites 单批 500 条约几十 KB，1 MB 足够宽松。 */
+const MAX_BODY_BYTES = BODY_MAX_BYTES;
+
+/** 统一读 JSON 体；超限给 413，解析失败给 400。
+ *
+ *  此前没有上限：任意大小的 POST 都会被整块读进内存（鉴权那边还会
+ *  clone 一份算摘要，峰值翻倍），Workers 128 MB 内存下直接 1101。 */
 async function readJson(request) {
+  const declared = Number(request.headers.get("Content-Length") || "0");
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    return { ok: false, response: err(413, "body_too_large",
+      `请求体超过 ${MAX_BODY_BYTES} 字节上限`) };
+  }
+  let raw;
   try {
-    return { ok: true, body: await request.json() };
+    raw = await request.arrayBuffer();
+  } catch {
+    return { ok: false, response: err(400, "bad_body", "请求体读取失败") };
+  }
+  if (raw.byteLength > MAX_BODY_BYTES) {
+    return { ok: false, response: err(413, "body_too_large",
+      `请求体超过 ${MAX_BODY_BYTES} 字节上限`) };
+  }
+  try {
+    return { ok: true, body: JSON.parse(new TextDecoder().decode(raw)) };
   } catch {
     return { ok: false, response: err(400, "bad_json", "请求体不是合法 JSON") };
   }
@@ -74,11 +97,20 @@ async function postShare(request, env) {
   const k = requireOssKey(r.body);
   if (!k.ok) return k.response;
 
+  // 有效期校验：此前任何非法值（ISO 字符串、秒级时间戳、已过期）
+  // 都被 Number() 变成 NaN 再静默降级为 null，短链直接永久有效，
+  // 而接口照样返回 201——用户以为设了 7 天。
+  const parsedExp = parseExpiresAt(r.body.expires_at);
+  if (!parsedExp.ok) {
+    return err(400, "bad_expires_at",
+      "expires_at 必须是未来的毫秒时间戳；长期有效请省略该字段");
+  }
+  const expiresAt = parsedExp.value;
   const created = await createShare(env, {
     ossKey: k.ossKey,
     bucket: r.body.bucket || env.OSS_BUCKET,
     note: r.body.note,
-    expiresAt: Number(r.body.expires_at),
+    expiresAt,
   });
   return json(
     { ok: true, token: created.token, url: created.url, expires_at: created.expiresAt },
@@ -240,8 +272,12 @@ export default {
       return handleShortLink(request, env, token, ctx);
     }
 
-    // 诊断：?rl=1 返回限流两层的当前读数，便于线上核对是否真的在拦
+    // 诊断：?rl=1 返回限流两层的当前读数，便于线上核对是否真的在拦。
+    // 必须和 /health 共用限流：此前它排在限流判定之前，可被无限刷。
     if (method === "GET" && path === "/health" && url.searchParams.get("rl") === "1") {
+      if (await tooManyRequests(request, env, "h", limitPerMin(env))) {
+        return err(429, "rate_limited", "请求过于频繁，请稍后再试。");
+      }
       return json(await rlProbe(env, request));
     }
 
@@ -255,7 +291,16 @@ export default {
     // ---- 以下全部需要鉴权 ----
     const auth = await verifyRequest(request, env);
     if (!auth.ok) {
-      return err(auth.status === 500 ? 500 : 401, auth.error, "签名校验未通过");
+      // 413 要原样透传：它表示「请求体太大」，说成 401 会让客户端误判成密钥错
+      const status = auth.status === 500 ? 500 : (auth.status === 413 ? 413 : 401);
+      return err(status, auth.error,
+                 auth.status === 413 ? "请求体过大" : "签名校验未通过");
+    }
+    // nonce_seen 每请求写一行，此前没有任何清理入口（pruneNonces 定义了
+    // 但从未被调用），表会单调增长并先把 D1 日写配额耗光。抽样 1/20 清理，
+    // 挂 waitUntil 不阻塞响应。
+    if (ctx && typeof ctx.waitUntil === "function" && Math.random() < 0.05) {
+      ctx.waitUntil(pruneNonces(env, effectiveWindow(env)));
     }
 
     const route = matchRoute(method, path);

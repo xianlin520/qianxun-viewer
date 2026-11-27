@@ -802,3 +802,139 @@ class TestRelFromKey(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestOssGateCoverage(unittest.TestCase):
+    """本地模式下，所有会连对象存储的入口都必须被闸住。
+
+    2026-11-27 之前只有 list_keys / download_to / upload 三处设闸，
+    test / head / list_images / make_public / revoke_public / delete_object
+    全部直连 OSS：本地模式下「测试连接」照常把 AK 发到远端、列举整个桶，
+    甚至真删云端对象。这条用例把「有哪些入口」固化下来。
+    """
+
+    def _svc(self):
+        from src.core import netguard
+        from src.core.oss_service import OssLibrary
+        with mock.patch.object(netguard, "is_local_only", lambda: False):
+            return OssLibrary("https://oss-cn-qingdao.aliyuncs.com",
+                              "demo-bucket", "ak-id", "ak-secret")
+
+    def test_every_network_entry_is_gated(self):
+        from src.core import netguard
+        svc = self._svc()
+        entries = {
+            "test": lambda: svc.test(),
+            "head": lambda: svc.head("k"),
+            "list_images": lambda: svc.list_images(),
+            "make_public": lambda: svc.make_public("k"),
+            "revoke_public": lambda: svc.revoke_public("k"),
+            "delete_object": lambda: svc.delete_object("k"),
+            "list_keys": lambda: svc.list_keys(),
+            "download_to": lambda: svc.download_to("k", Path("x.bin")),
+            "upload": lambda: svc.upload(Path("x.bin"), "k"),
+        }
+        with mock.patch.object(netguard, "is_local_only", lambda: True):
+            for name, fn in entries.items():
+                with self.assertRaises(netguard.OfflineError, msg=f"{name} 没被拦下"):
+                    fn()
+
+
+class TestSharePagination(unittest.TestCase):
+    """翻页必须拿全才算成功：半量数据被当成全量会误导「已撤销全部」。"""
+
+    def _srv(self):
+        from src.core.share_server import ShareServer
+        return ShareServer("https://x.test", "secret")
+
+    def test_incomplete_pagination_is_reported(self):
+        srv = self._srv()
+        # 每页都返回满额且始终带游标：循环会被 max_pages 截断
+        srv.list_shares = lambda **kw: (True, (["t"] * 200, 1700000000000))
+        ok, data = srv.list_all_shares(max_pages=3)
+        self.assertFalse(ok, "没取全却报了成功")
+        self.assertIn("仍未到末尾", str(data))
+
+    def test_complete_pagination_succeeds(self):
+        srv = self._srv()
+        calls = {"n": 0}
+
+        def fake(**kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return True, (["t"] * 2, 12345)
+            return True, (["t"], None)
+
+        srv.list_shares = fake
+        ok, data = srv.list_all_shares(max_pages=5)
+        self.assertTrue(ok, data)
+        self.assertEqual(len(data), 3)
+
+    def test_non_dict_response_is_handled(self):
+        srv = self._srv()
+        srv._request = lambda *a, **k: (True, ["not", "a", "dict"])
+        ok, data = srv.list_shares()
+        self.assertFalse(ok)
+        self.assertIn("格式异常", str(data))
+
+
+class TestRemovedMapType(unittest.TestCase):
+    """移入记录是外部可编辑文本，类型不对要回退，不能抛异常中断还原。"""
+
+    def test_non_dict_json_falls_back_to_empty(self):
+        from src.utils import file_ops
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for bad in ("[]", '["a"]', "null", '"x"', "123"):
+                (d / file_ops.REMOVED_MAP).write_text(bad, "utf-8")
+                self.assertEqual(file_ops._load_removed_map(d), {},
+                                 f"内容 {bad} 应按空映射处理")
+
+    def test_valid_dict_is_returned(self):
+        from src.utils import file_ops
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / file_ops.REMOVED_MAP).write_text('{"a.jpg": "sub"}', "utf-8")
+            self.assertEqual(file_ops._load_removed_map(d), {"a.jpg": "sub"})
+
+
+class TestPhashCanonical(unittest.TestCase):
+    """指纹必须与「请求了哪一档、缓存命中没命中」无关。
+
+    修复前实测同一文件在不同档位/缓存状态下可差 2 位，而查重阈值只有 4 位，
+    足以让同一批图今天查得出重复、明天查不出。
+    """
+
+    def test_phash_independent_of_tier_and_cache_state(self):
+        import random
+        from PIL import Image, ImageDraw
+        from src.core import thumbnail
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = root / "a.jpg"
+            im = Image.new("RGB", (1600, 1200), (245, 245, 245))
+            d = ImageDraw.Draw(im)
+            rnd = random.Random(11)
+            for _ in range(24):
+                x0, y0 = rnd.randrange(1400), rnd.randrange(1000)
+                d.ellipse([x0, y0, x0 + rnd.randrange(40, 160), y0 + rnd.randrange(40, 160)],
+                          outline=(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)),
+                          width=6)
+            im.save(img, "JPEG", quality=92)
+            item = type("I", (), {"path": img, "size_bytes": img.stat().st_size,
+                                  "mtime": img.stat().st_mtime, "remote_key": None})()
+            cache = root / "cache"
+            cache.mkdir()
+            got = []
+            _, h1 = thumbnail.generate(cache, item, 256, True)   # 冷缓存 256 档
+            got.append(h1)
+            _, h2 = thumbnail.generate(cache, item, 512, True)   # 冷缓存 512 档
+            got.append(h2)
+            _, h3 = thumbnail.generate(cache, item, 256, True)   # 热缓存
+            got.append(h3)
+            got.append(thumbnail.phash_for(cache, item))
+            self.assertTrue(all(got), f"取到空指纹：{got}")
+            for other in got[1:]:
+                dist = bin(int(got[0], 16) ^ int(other, 16)).count("1")
+                self.assertEqual(dist, 0, f"指纹漂移 {dist} 位：{got}")

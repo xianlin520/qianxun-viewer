@@ -137,6 +137,9 @@ class LibraryController(QObject):
         self._fav_syncing = False
         #: 路径 -> (原图像素, 实际解出像素)。放大时据此判断要不要重解
         self.last_decoded_pixels: dict[str, tuple[int, int]] = {}
+        #: 上传任务互斥。放在控制器上而不是对话框上：对话框每次都是新实例，
+        #: 实例级标志挡不住「关掉再打开」后的并发上传。
+        self.upload_running = False
         self._rkey_cache: dict[str, str] = {}
         self._rkey_cache_tag = None
         self.share_blocked = False   # 是否因“阻止公共访问”失败（可降级签名外链）

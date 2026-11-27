@@ -12,10 +12,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt, QThreadPool, QTimer
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import QPushButton, QWidget
 
-from ..core import thumbnail
 from ..utils import memory
 from .input import wheel_steps
 from . import theme
@@ -458,8 +457,15 @@ class ViewerOverlay(QWidget):
 
     def hideEvent(self, e) -> None:
         super().hideEvent(e)
-        # 无论从哪条路径隐藏（Esc、点击外部、父窗口关闭），都释放位图
+        # 无论从哪条路径隐藏（Esc、点击外部、父窗口关闭），都释放位图。
+        # 重采样结果也要一起放：高质量档下它最大 2400 万像素（约 96MB），
+        # 只清 _pix 的话关掉大图后内存仍挂着上一张的副本。
         self._pix = QPixmap()
+        self._resample = None
+        self._resample_key = None
+        self._resample_timer.stop()
+        self._resample_pending = None
+        self._resample_jobs.clear()
 
     def keyPressEvent(self, e) -> None:
         k = e.key()
@@ -467,9 +473,13 @@ class ViewerOverlay(QWidget):
         if k == Qt.Key.Key_Escape:
             self.close_overlay()
         elif k == Qt.Key.Key_Left:
-            self.show_index(self._index - 1)
+            # 已在首张时不动：show_index 会把索引夹回同一张，
+            # 但副作用是缩放复位、旋转清零、占位缩略图重新闪一次
+            if self._index > 0:
+                self.show_index(self._index - 1)
         elif k == Qt.Key.Key_Right:
-            self.show_index(self._index + 1)
+            if 0 <= self._index < len(items) - 1:
+                self.show_index(self._index + 1)
         elif k == Qt.Key.Key_F and 0 <= self._index < len(items):
             self.controller.toggle_favorite(items[self._index])
             self.update()

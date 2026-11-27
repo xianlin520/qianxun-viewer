@@ -83,13 +83,25 @@ async function counterExceeded(name, limit, periodSec) {
   }
 }
 
+/** 客户端标识的短指纹：够用来对齐日志，又不把 IP 回显给调用方。 */
+function fingerprint(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0").slice(0, 8);
+}
+
 /** 诊断用：把两层的当前读数带回去，便于线上核对。 */
 export async function probe(env, request, bucket = "probe") {
-  const out = { key: clientKey(request) };
+  // 此前直接回显 clientKey(request)（即 CF-Connecting-IP）：
+  // 这个端点免鉴权，任何匿名请求都能拿到自己的 IP 与配置概况。
+  const out = { keyHash: fingerprint(clientKey(request)) };
   const rl = env && env.RATE_LIMITER;
   if (rl && typeof rl.limit === "function") {
     try {
-      out.binding = await rl.limit({ key: `${bucket}:${out.key}` });
+      out.binding = await rl.limit({ key: `${bucket}:${clientKey(request)}` });
     } catch (e) {
       out.binding = { error: String(e) };
     }

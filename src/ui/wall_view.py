@@ -11,13 +11,16 @@ from __future__ import annotations
 import bisect
 
 from PySide6.QtCore import QPoint, QRect, Qt, QEvent, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QAbstractScrollArea
 
-from ..core import thumbnail
-from .input import WHEEL_UNIT, wheel_steps
+from .input import wheel_steps
 from .thumb_cache import THUMBS, ScaleMode, tier_for
 from . import theme
+
+#: 滚轮一格最少滚多少像素。这是像素量，取自下方 row_height 所在的量纲；
+#: 不要用 WHEEL_UNIT（那是滚轮角度单位 120）当像素下限。
+MIN_WHEEL_PX = 96.0
 
 
 def _wheel_delta(e) -> float:
@@ -143,9 +146,8 @@ class WallView(QAbstractScrollArea):
                     if cell is not None and cell.contains(p):
                         return idx
             return -1
-        for idx, cell in enumerate(self._cells):
-            if cell is not None and cell.contains(p):
-                return idx
+        # _rows 为空时 relayout 总是把 _cells 全填 None，下面的线性兜底
+        # 不可能命中，留着只会让人以为还有第二种布局分支
         return -1
 
     def visible_range(self) -> tuple[int, int]:
@@ -181,7 +183,9 @@ class WallView(QAbstractScrollArea):
         # 微调时滚不动、稍大一点又滚过头。
         if not steps:
             return
-        step = max(WHEEL_UNIT, self.row_height)
+        # 这里的下限必须是像素：WHEEL_UNIT 是滚轮的角度单位常量（120），
+        # 拿它当像素下限只是数值巧合能跑，行高 96~119 时一格会多滚一点。
+        step = max(MIN_WHEEL_PX, self.row_height)
         sb = self.verticalScrollBar()
         sb.setValue(sb.value() - int(round(steps * step)))
 

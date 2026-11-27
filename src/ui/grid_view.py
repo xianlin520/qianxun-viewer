@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import (QAbstractListModel, QModelIndex, QPoint, QRect, QSize,
                             Qt, QTimer, Signal)
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QListView, QStyledItemDelegate, QStyle
 
 from .thumb_cache import THUMBS, ScaleMode, tier_for

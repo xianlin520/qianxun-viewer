@@ -196,6 +196,10 @@ class ShareServer:
         ok, data = self._request("GET", "/api/shares?" + "&".join(parts))
         if not ok:
             return False, data
+        if not isinstance(data, dict):
+            # 服务端改版/中间件替换成健康检查时会返回数组或字符串，
+            # 直接 .get 会抛 AttributeError 打穿到 UI 线程
+            return False, "服务端返回格式异常"
         return True, (data.get("items", []), data.get("next_cursor"))
 
     def list_all_shares(self, oss_key: str = "", page: int = 200, max_pages: int = 50):
@@ -213,8 +217,11 @@ class ShareServer:
             items, cursor = res
             out.extend(items)
             if not cursor or not items:
-                break
-        return True, out
+                return True, out
+        # 循环走完仍带游标 = 没取全。此前直接 return True，调用方据此
+        # 把「撤销全部」报成成功，实际只撤了前 max_pages 页。
+        return False, (f"记录过多：已取 {len(out)} 条仍未到末尾"
+                       f"（上限 {max_pages} 页），已中止，请缩小范围重试")
 
     def revoke(self, token: str):
         ok, data = self._request("DELETE", f"/api/shares/{token}", timeout=TIMEOUT_LIGHT)
@@ -272,4 +279,5 @@ class ShareServer:
             out.extend(items)
             if not cursor or not items:
                 return True, out
-        return True, out
+        return False, (f"收藏过多：已取 {len(out)} 条仍未到末尾"
+                       f"（上限 {max_pages} 页），已中止，请缩小范围重试")

@@ -49,6 +49,20 @@ export function isExpired(rec) {
   return !!(rec && rec.expires_at && rec.expires_at <= Date.now());
 }
 
+/**
+ * 解析请求里的 expires_at。返回 { ok, value } 或 { ok: false }。
+ *
+ * 语义：缺省 / null / 空串 = 长期有效；给了就必须是「未来的毫秒时间戳」。
+ * 此前非法值（ISO 字符串、秒级时间戳、已过期）被 Number() 变成 NaN 后
+ * 静默降级成 null，短链永久有效，接口还返回 201。
+ */
+export function parseExpiresAt(raw, now = Date.now()) {
+  if (raw === undefined || raw === null || raw === "") return { ok: true, value: null };
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= now) return { ok: false, value: null };
+  return { ok: true, value: Math.trunc(n) };
+}
+
 /** 创建短链。返回 { token, url, expiresAt } */
 export async function createShare(env, { ossKey, bucket, note, expiresAt }) {
   const now = Date.now();

@@ -20,7 +20,8 @@ import { createHash, createHmac } from "node:crypto";
 import { verifyRequest } from "../src/auth.js";
 import { tooManyRequests } from "../src/ratelimit.js";
 import { presignGetUrl } from "../src/oss.js";
-import { makeToken, parseShortPath, isExpired } from "../src/shares.js";
+import { makeToken, parseShortPath, isExpired, parseExpiresAt } from "../src/shares.js";
+import { BODY_MAX_BYTES } from "../src/auth.js";
 import { validateItem, ValidationError, pullFavorites } from "../src/favorites.js";
 import { escapeHtml, escapeAttr, jsonLiteral, safeExt } from "../src/html.js";
 
@@ -500,4 +501,55 @@ test("看图页：模板里出现未定义占位符时抛错", () => {
       throw new Error(`未定义占位符 ${m}`);
     });
   }, /未定义占位符/);
+});
+
+// ---- 有效期：非法值必须被拒，不能静默变永久 ----
+
+test("expires_at：缺省 / null / 空串表示长期有效", () => {
+  for (const v of [undefined, null, ""]) {
+    assert.deepEqual(parseExpiresAt(v), { ok: true, value: null });
+  }
+});
+
+test("expires_at：未来毫秒时间戳被接受并截断为整数", () => {
+  const now = 1_700_000_000_000;
+  assert.deepEqual(parseExpiresAt(now + 60_000, now), { ok: true, value: now + 60_000 });
+  assert.deepEqual(parseExpiresAt(String(now + 60_000), now),
+                   { ok: true, value: now + 60_000 });
+  assert.deepEqual(parseExpiresAt(now + 60_000.7, now), { ok: true, value: now + 60_000 });
+});
+
+test("expires_at：ISO 字符串、秒级时间戳、已过期、负值一律拒绝", () => {
+  const now = 1_700_000_000_000;
+  const bad = [
+    "2026-12-01T00:00:00Z",     // Number() -> NaN
+    Math.floor(now / 1000),     // 秒级：远小于 now
+    now - 1,                    // 已过期
+    -5,
+    "abc",
+    NaN,
+  ];
+  for (const v of bad) {
+    assert.equal(parseExpiresAt(v, now).ok, false, `应拒绝：${String(v)}`);
+  }
+});
+
+// ---- 请求体上限：超大 body 在算摘要之前就被拒 ----
+
+test("鉴权：超上限的请求体返回 413，而不是 401", async () => {
+  const req = await signedRequest({
+    method: "POST",
+    url: "https://x/api/favorites",
+    body: "{}",
+  });
+  // 伪造一个超限的 Content-Length（构造真 1MB+ 字符串只为验证分支，代价太大）
+  const big = new Request(req.url, {
+    method: "POST",
+    headers: { ...Object.fromEntries(req.headers), "Content-Length": String(BODY_MAX_BYTES + 1) },
+    body: "{}",
+  });
+  const r = await verifyRequest(big, { QX_SHARED_SECRET: SECRET, AUTH_WINDOW: "300" });
+  assert.equal(r.ok, false);
+  assert.equal(r.status, 413);
+  assert.equal(r.error, "body_too_large");
 });

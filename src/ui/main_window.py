@@ -79,7 +79,6 @@ class MainWindow(QWidget):
         self.controller = LibraryController(self.model, self.view,
                                             self.delegate, self.settings)
         self.viewer = ViewerOverlay(self, self.controller)
-        self._pressed_single: set[int] = set()
         self._last_click_key: tuple | None = None
         self._ratio_hinted = False
         self._wire()
@@ -212,7 +211,6 @@ class MainWindow(QWidget):
         self.view.visible_range_changed.connect(self.controller.ensure_visible_thumbs)
         self.view.geometry_changed.connect(self.controller.on_view_resized)
         self.view.customContextMenuRequested.connect(self._context_menu)
-        self.view.pressed.connect(self._on_pressed)
         self.view.clicked.connect(self._on_clicked)
         self.view.card_action.connect(self._on_card_action)
         self.pager.page_changed.connect(self.controller.set_page)
@@ -238,7 +236,10 @@ class MainWindow(QWidget):
         # 按 F / Del / Ctrl+C 也会误作用到列表选择。
         _g = self._guard
         QShortcut(QKeySequence("F11"), self, self._toggle_fullscreen)
-        QShortcut(QKeySequence("F5"), self, self.controller.reload_current)
+        # F5 也要守卫：大图开着时刷新会重建 view_items，而 viewer 仍按旧索引
+        # 解释新列表——HUD 显示另一张图的名字，此时按 F 会把「最爱」写到
+        # 另一张图上（错误的文件被改）。
+        QShortcut(QKeySequence("F5"), self, _g(self.controller.reload_current))
         QShortcut(QKeySequence("R"), self, _g(
             lambda: self.controller.trash_mode and [
                 self.controller.restore_item(i) for i in self._selected_items()]))
@@ -380,6 +381,13 @@ class MainWindow(QWidget):
             self.btn_online.blockSignals(True)
             self.btn_online.setChecked(False)
             self.btn_online.blockSignals(False)
+            # set_online 在「未配置 OSS」等分支提前返回，上面已经把垃圾桶
+            # 取消勾选并关掉了 delegate 的还原按钮，这里按控制器真实状态回填，
+            # 否则菜单与按钮会各说一套
+            self.act_trash.blockSignals(True)
+            self.act_trash.setChecked(bool(self.controller.trash_mode))
+            self.act_trash.blockSignals(False)
+            self.delegate.trash_mode = bool(self.controller.trash_mode)
         self._sync_mode_ui()
 
     def _on_trash_toggled(self, on: bool) -> None:
@@ -534,7 +542,9 @@ class MainWindow(QWidget):
         self.controller.set_thumb_size(self.delegate.thumb_size)
         self.wall.row_height = self.delegate.thumb_size
 
-        self.controller.page = s.last_page
+        # 不能直接赋 page：首批扫描常常只够 1 页，控制器的夹取会把它压成 0
+        # 且再也回不来。restore_page 会等总页数够大再落地。
+        self.controller.restore_page(s.last_page)
         self._sync_mode_ui()
         start = s.default_open_dir or (
             s.last_dir if s.auto_load_last else "")
@@ -597,20 +607,15 @@ class MainWindow(QWidget):
         vi = self.controller.view_items
         return [vi[i] for i in sorted(self.wall.selection) if i < len(vi)]
 
-    def _on_pressed(self, index) -> None:
-        """鼠标按下：记录「按下前」的选择集，用于判断这是第几次点击。
-
-        不能在 pressed 阶段直接判断“是否已选中”——QListView 在 pressed
-        时已更新选择集，会让首次点击也满足条件（单击就开大图）。"""
-        rows = {i.row() for i in self.view.selectedIndexes()}
-        self._pressed_single = rows          # 按下前的单图选择（可能为空）
-
     def _on_clicked(self, index) -> None:
         """再次点击同一张（且它是唯一选中项）才进大图。
 
         必须用「路径 + 当前页码」而不是行号记忆：翻页/换目录/改排序后
         行号会指向另一张图，用行号会导致第 2 页点第一张就直接开图。"""
         if index is None or not index.isValid():
+            # 点空白等于放弃「刚才点过哪张」：否则取消选择后再单击同一张，
+            # 会被当成第二次点击直接开大图
+            self._last_click_key = None
             return
         rows = {i.row() for i in self.view.selectedIndexes()}
         if rows != {index.row()}:

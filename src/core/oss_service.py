@@ -243,10 +243,12 @@ class OssLibrary:
                 self.bucket = oss2.Bucket(auth, endpoint, bucket)
 
     def test(self) -> str:
+        self._gate()
         info = self.bucket.get_bucket_info()
         return getattr(info, "name", self.bucket_name) or self.bucket_name
 
     def head(self, key: str) -> bool:
+        self._gate()
         try:
             self.bucket.head_object(key)
             return True
@@ -254,7 +256,14 @@ class OssLibrary:
             return False
 
     def _gate(self) -> None:
-        """所有会连对象存储的入口先过这里。"""
+        """所有会连对象存储的入口先过这里。
+
+        2026-11-27：此前只有 list_keys / download_to / upload 三处设了闸，
+        test / head / list_images / make_public / revoke_public / delete_object
+        全部漏掉——本地模式下「测试连接」照常把 AK 发到远端、列举整个桶、
+        甚至真删云端对象，与「不依赖调用方自觉」的设计承诺相反。
+        新增任何碰 self.bucket 的方法，第一行都要调它。
+        """
         from . import netguard
         netguard.require("oss", self.endpoint)
 
@@ -273,6 +282,7 @@ class OssLibrary:
 
         列举整个 Bucket（任意文件夹下的图片都纳入），
         跳过目录占位对象与非图片文件。"""
+        self._gate()
         objs = [o for o in self._oss2.ObjectIterator(self.bucket)
                 if not o.key.endswith("/")
                 and Path(o.key).suffix.lower() in IMAGE_EXTS]
@@ -309,14 +319,17 @@ class OssLibrary:
 
     def make_public(self, key: str) -> None:
         """单个对象设为公共读（桶可保持私有）。"""
+        self._gate()
         self.bucket.put_object_acl(key, self._oss2.OBJECT_ACL_PUBLIC_READ)
 
     def revoke_public(self, key: str) -> None:
         """撤回公共读（对象 ACL 恢复继承桶权限）。"""
+        self._gate()
         self.bucket.put_object_acl(key, self._oss2.OBJECT_ACL_DEFAULT)
 
     def delete_object(self, key: str) -> None:
         """删除云端对象（不可逆，调用方需自行确认）。"""
+        self._gate()
         self.bucket.delete_object(key)
 
     def download_to(self, key: str, dest: Path, thumb: int = 0) -> None:

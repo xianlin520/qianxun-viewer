@@ -177,9 +177,17 @@ class AppSettings:
     def sync(self) -> None:
         self._s.sync()
 
+    #: 需要 DPAPI 保护的键。此前只迁移了 oss_ak_secret，短链服务端密钥
+    #: 一直以明文躺在 ini 里——功能上看不出异常，直到有人拷走这个文件。
+    PROTECTED_KEYS = ("oss_ak_secret", "server_secret")
+
     def _migrate_secret(self) -> None:
-        """历史版本 SK 为明文：启动时一次性改写为 DPAPI 密文。"""
-        raw = self._s.value("oss_ak_secret")
-        if raw and not str(raw).startswith(secret.PREFIX):
-            self._s.setValue("oss_ak_secret", secret.protect(str(raw)))
+        """历史版本密钥为明文：启动时一次性改写为 DPAPI 密文。"""
+        changed = False
+        for key in self.PROTECTED_KEYS:
+            raw = self._s.value(key)
+            if raw and not str(raw).startswith(secret.PREFIX):
+                self._s.setValue(key, secret.protect(str(raw)))
+                changed = True
+        if changed:
             self._s.sync()

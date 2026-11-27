@@ -133,8 +133,12 @@ class UploadDialog(QDialog):
         self._refresh()
         if not self.controller.oss_configured():
             return
-        if getattr(self, "_running", False):
-            return                      # 防连点：否则同一个文件会被并发上传多次
+        # 互斥标志放在控制器上：对话框每次都是新实例，实例级标志挡不住
+        # 「关掉对话框再打开」后并发跑两个上传 worker
+        if getattr(self.controller, "upload_running", False):
+            self.lbl.setText("已有上传任务在跑，请等它结束")
+            return
+        self.controller.upload_running = True
         w, total, skipped = self.controller.create_upload_worker()
         if w is None:
             self.lbl.setText("当前无法上传（在线模式或未加载本地库）")
@@ -155,8 +159,13 @@ class UploadDialog(QDialog):
                                 f"完成：新传 {up}，跳过已传 {skipped}"
                                 + (f"，失败 {fd}" if fd else "")),
                             self._done()))
+        # worker 可能整体中断（索引写盘失败等），此前没有任何通道，
+        # 进度条会永远停在 N/total
+        w.signals.failed.connect(
+            lambda msg: (self.lbl.setText(msg), self._done()))
         self.controller.pool.start(w)
 
     def _done(self) -> None:
         self._running = False
+        self.controller.upload_running = False
         self.btn_start.setEnabled(True)

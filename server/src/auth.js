@@ -75,6 +75,10 @@ export async function pruneNonces(env, windowSec) {
   }
 }
 
+/** 请求体上限。必须在算 bodyHash 之前拦住：那里要 clone + arrayBuffer，
+ *  会把整块体读进内存两次，大请求直接把 Worker 打到 1101。 */
+export const BODY_MAX_BYTES = 1024 * 1024;
+
 export async function verifyRequest(request, env) {
   const secret = env.QX_SHARED_SECRET;
   if (!secret) {
@@ -103,7 +107,14 @@ export async function verifyRequest(request, env) {
   // 读取 body 用于签名（调用方需保证 body 未被消费）
   let bodyHash = "";
   if (request.method !== "GET" && request.method !== "HEAD") {
+    const declared = Number(request.headers.get("Content-Length") || "0");
+    if (Number.isFinite(declared) && declared > BODY_MAX_BYTES) {
+      return { ok: false, status: 413, error: "body_too_large" };
+    }
     const raw = await request.clone().arrayBuffer();
+    if (raw.byteLength > BODY_MAX_BYTES) {
+      return { ok: false, status: 413, error: "body_too_large" };
+    }
     bodyHash = await sha256Hex(raw);
   }
 

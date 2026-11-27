@@ -99,10 +99,14 @@ def restore_from_remove(src: Path, image_root: Path) -> Path:
 
 
 def _load_removed_map(remove_dir: Path) -> dict:
+    """读移入记录。文件是外部可编辑的文本，内容类型也必须校验：
+    顶层是数组/null 时，调用方的 mapping[...] = rel 会抛 TypeError，
+    还原流程中断在半完成状态。"""
     try:
-        return json.loads((remove_dir / REMOVED_MAP).read_text("utf-8"))
+        data = json.loads((remove_dir / REMOVED_MAP).read_text("utf-8"))
     except Exception:
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _save_removed_map(remove_dir: Path, mapping: dict) -> None:

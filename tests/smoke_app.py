@@ -369,6 +369,29 @@ def t_pager():
     # 越界载荷被夹取
     got.clear(); p._goto(-5); p._goto(99)
     assert got == [0, 4], got
+def t_wall_wheel():
+    """图片墙滚轮：量纲回归。
+
+    曾经把滚轮的角度常量（120）当像素下限用，行高 96~119 时一格会多滚；
+    另有一次改动把 MIN_WHEEL_PX 写漏，滚动直接 NameError（pyflakes 抓到）。
+    """
+    from src.ui import wall_view
+    win = MainWindow()
+    win.resize(900, 700)
+    win.show()
+    app.processEvents()
+    bar = win.wall.verticalScrollBar()
+    start = bar.value()
+    win.wall._wheel_scroll(1.0)
+    assert bar.value() >= start, "向下滚轮不该让视图往上"
+    win.wall._wheel_scroll(-1.0)
+    assert bar.value() == start, f"来回滚一格没有回到原位：{start} → {bar.value()}"
+    assert wall_view.MIN_WHEEL_PX > 0, "像素下限未定义"
+    win.close()
+
+
+step("图片墙滚轮量纲", t_wall_wheel)
+
 step("分页夹取", t_pager)
 
 from src.ui.duplicates_dialog import DuplicatesDialog

@@ -263,27 +263,29 @@ class HashWorker(QRunnable):
         self.signals = HashSignals()
 
     def _fill_phash(self, item) -> str:
-        # 1) 已有缩略图缓存：直接算指纹（本地/在线通用）
+        # 指纹一律取自 PHASH_TIER 这一档：换档位或换缓存状态都不该改变结果
+        if self.image_root is not None and not item.remote_key:
+            return thumbnail.phash_for(self.image_root, item)
+        # 1) 已有缩略图缓存：直接算指纹（在线项）
         if self.image_root is not None:
-            for tier in (256, 512):
-                fp = thumbnail.thumb_path(self.image_root, item, tier)
-                if fp.exists():
-                    ph = thumbnail.phash_of_file(fp)
-                    if ph:
-                        return ph
+            fp = thumbnail.thumb_path(self.image_root, item, thumbnail.PHASH_TIER)
+            if fp.exists():
+                ph = thumbnail.phash_of_file(fp)
+                if ph:
+                    return ph
         # 2) 在线项：下载 OSS IMG 256 档缩略图后算（顺带落缓存）
         if item.remote_key and self.oss is not None and self.image_root is not None:
-            out = thumbnail.thumb_path(self.image_root, item, 256)
+            out = thumbnail.thumb_path(self.image_root, item, thumbnail.PHASH_TIER)
             try:
                 out.parent.mkdir(parents=True, exist_ok=True)
-                self.oss.download_to(item.remote_key, out, thumb=256)
+                self.oss.download_to(item.remote_key, out,
+                                     thumb=thumbnail.PHASH_TIER)
                 return thumbnail.phash_of_file(out)
             except Exception:
                 return ""
-        # 3) 本地项：生成 256 档缩略图并算指纹（顺带落缓存）
+        # 3) 本地项兜底：按固定档生成后取指纹（顺带落缓存）
         if not item.remote_key and self.image_root is not None:
-            _, ph = thumbnail.generate(self.image_root, item, 256, True)
-            return ph
+            return thumbnail.phash_for(self.image_root, item)
         return ""
 
     def run(self):
@@ -351,7 +353,6 @@ class UploadWorker(QRunnable):
     def run(self):
         import threading
         from concurrent.futures import ThreadPoolExecutor
-        from ..core.oss_service import OssIndex
         lock = threading.Lock()
         counter = {"done": 0, "up": 0, "fail": 0, "dirty": 0}
         total = len(self.tasks)
@@ -382,13 +383,29 @@ class UploadWorker(QRunnable):
                 flush = counter["dirty"] >= 20 or d == total
                 if flush:
                     counter["dirty"] = 0
-            if flush:
-                self.index.save()
+                    try:
+                        self.index.save()     # 锁内：与 index.put 互斥
+                    except Exception:
+                        pass
             _emit(self.signals.progress, d, total, local.name)
 
-        with ThreadPoolExecutor(self.threads) as ex:
-            list(ex.map(one, self.tasks))
-        self.index.save()   # 收尾兜底：中断/取消时也要保住已成功的索引
+        try:
+            with ThreadPoolExecutor(self.threads) as ex:
+                list(ex.map(one, self.tasks))
+        except Exception as exc:
+            # 此前 run() 全程无兜底：索引写盘或任何 one() 未覆盖的异常会逃出
+            # 线程，finished/failed 都不发，界面进度条永远停在 N/total，
+            # 「上传成功但没落索引」的条目下次还会重传。
+            _emit(self.signals.failed, f"上传中断：{exc}")
+            return
+        finally:
+            # 中断/取消时也要保住已成功的索引；save 必须与 put 互斥，
+            # 否则序列化途中别的线程插入新键会丢条目甚至抛异常。
+            with lock:
+                try:
+                    self.index.save()
+                except Exception:
+                    pass
         _emit(self.signals.finished, counter["up"], counter["fail"])
 
 

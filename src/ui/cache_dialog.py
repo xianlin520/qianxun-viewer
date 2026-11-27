@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QMessageBox,
 
 from ..core import thumbnail
 from ..utils.format import human_size
+from .async_call import AsyncCaller
 
 
 class CacheDialog(QDialog):
@@ -21,17 +22,20 @@ class CacheDialog(QDialog):
         self.label = QLabel()
         lay.addWidget(self.label)
 
-        btn_orphan = QPushButton("清理孤儿缓存（当前库已不存在图片的缓存）")
-        btn_all = QPushButton("清空当前目录全部缓存")
+        self.btn_orphan = QPushButton("清理孤儿缓存（当前库已不存在图片的缓存）")
+        self.btn_all = QPushButton("清空当前目录全部缓存")
         btn_close = QPushButton("关闭")
         row = QHBoxLayout()
-        row.addWidget(btn_orphan)
-        row.addWidget(btn_all)
+        row.addWidget(self.btn_orphan)
+        row.addWidget(self.btn_all)
         row.addWidget(btn_close)
         lay.addLayout(row)
 
-        btn_orphan.clicked.connect(self._clean_orphans)
-        btn_all.clicked.connect(self._clean_all)
+        # 删除动作可能涉及上万个文件，必须离开 UI 线程
+        self.async_ = AsyncCaller(self)
+
+        self.btn_orphan.clicked.connect(self._clean_orphans)
+        self.btn_all.clicked.connect(self._clean_all)
         btn_close.clicked.connect(self.accept)
         self._refresh()
 
@@ -68,10 +72,30 @@ class CacheDialog(QDialog):
             QMessageBox.StandardButton.Yes)
         if ans != QMessageBox.StandardButton.Yes:
             return
-        removed = self.controller.clean_cache_orphans()
-        QPixmapCache.clear()
-        self.controller.wall_update.emit()
-        self._refresh(extra=f"已清理孤儿缓存 {removed} 个。")
+        self._run_clean(self.controller.clean_cache_orphans,
+                        lambda n: f"已清理孤儿缓存 {n} 个。")
+
+    def _run_clean(self, fn, message) -> None:
+        """删除成千上万个缓存文件要几十秒，必须离开 UI 线程：
+        此前在按钮槽里同步跑，期间窗口直接「未响应」。"""
+        n, _b = self.controller.cache_info()
+        self.btn_orphan.setEnabled(False)
+        self.btn_all.setEnabled(False)
+        self._refresh(extra=f"正在清理（共 {n} 个文件）…")
+
+        def done(removed):
+            QPixmapCache.clear()
+            self.controller.wall_update.emit()
+            self.btn_orphan.setEnabled(True)
+            self.btn_all.setEnabled(True)
+            self._refresh(extra=message(removed))
+
+        def fail(exc):
+            self.btn_orphan.setEnabled(True)
+            self.btn_all.setEnabled(True)
+            self._refresh(extra=f"清理失败：{exc}")
+
+        self.async_.run(fn, on_done=done, on_fail=fail)
 
     def _clean_all(self) -> None:
         n, b = self.controller.cache_info()
@@ -83,7 +107,5 @@ class CacheDialog(QDialog):
             QMessageBox.StandardButton.No)
         if ans != QMessageBox.StandardButton.Yes:
             return
-        self.controller.clean_cache_all()
-        QPixmapCache.clear()
-        self.controller.wall_update.emit()
-        self._refresh(extra="已清空全部缓存，浏览时将自动重建。")
+        self._run_clean(self.controller.clean_cache_all,
+                        lambda _n: "已清空全部缓存，浏览时将自动重建。")
