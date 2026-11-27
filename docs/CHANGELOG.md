@@ -3,6 +3,30 @@
 本文件记录千寻影集（QianXun Album）的重要变更。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/)，版本号遵循语义化版本。
 
+## [1.7.3] - 2026-11-27
+
+### 修复
+
+- **大图里滚轮缩放完全没反应**。`ViewerOverlay.wheelEvent` 里取缩放倍数写的是
+  `ZOOM_STEP`，而它是类属性，方法内裸写这个名字会抛 `NameError`。
+  Qt 会吞掉 Python 重写方法里抛出的异常，只往 stderr 打一段 traceback；
+  打包版没有控制台，于是现象就是「滚轮动了但画面不动」，六个版本没人发现。
+  改成 `self.ZOOM_STEP`。
+
+  复现与验证：构造真实 `QWheelEvent` 调 `wheelEvent`。修复前抛
+  `NameError: name 'ZOOM_STEP' is not defined`；修复后缩放从 1.0000 到 0.8696，
+  一格滚轮 1.15 倍，与设计一致。
+
+- 顺手扫了一遍同类隐患：方法体里裸写本类属性的地方，`src/` 下现在 0 处
+  （用 AST 扫描类级赋值名与方法内自由变量求交叉）。
+
+### 改进
+
+- **exe 带上版本资源信息**。此前打包产物没有版本块，资源管理器里右键看到的
+  文件版本是空的，只能靠文件名判断。现在 `QianXunViewer.spec` 从
+  `src/meta.py` 读版本，写进 PE 资源：文件版本、产品版本、产品名、
+  公司名、版权都是实际值，只有一处版本源。
+
 ## [未发布] 项目迁移
 
 仓库从 `E:\QoderWork\qianxun-viewer` 迁到 `E:\AiAgentWork\QianxunWork\qianxun-viewer`。

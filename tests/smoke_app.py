@@ -13,6 +13,7 @@
 import os
 import sys
 import tempfile
+import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -132,6 +133,55 @@ def t_viewer():
     assert v._pix.isNull(), "关闭后未释放 pixmap"
     v.close()
 step("大图双击切换与释放", t_viewer)
+
+
+def t_viewer_wheel():
+    """滚轮必须真的改缩放。
+
+    2026-11-27 之前这里没有用例，而 wheelEvent 里把类属性 ZOOM_STEP 写成了
+    裸名，运行时 NameError 被 Qt 吞掉，滚轮从 v1.6.5 起一直无反应。
+    这条用例直接把「一格滚轮缩放一级」钉住。
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QPixmap, QWheelEvent
+
+    v = ViewerOverlay(None, None)
+    v.resize(900, 700)
+    v.show()
+    app.processEvents()
+    v._pix = QPixmap(400, 300)
+    v._pix.fill()
+    v._scale = 1.0
+
+    def wheel(delta_y):
+        ev = QWheelEvent(QPointF(450, 350), QPointF(450, 350), QPoint(0, 0),
+                         QPoint(0, delta_y), Qt.MouseButton.NoButton,
+                         Qt.KeyboardModifier.NoModifier,
+                         Qt.ScrollPhase.NoScrollPhase, False)
+        before = v._scale
+        v.wheelEvent(ev)
+        return before, v._scale
+
+    # 一格 = 120（1/8 度），向下滚缩小，向上滚放大
+    b, a = wheel(-120)
+    assert a < b, f"向下滚没有缩小：{b} -> {a}"
+    # 向下滚一格 delta=-1，factor = ZOOM_STEP ** -1
+    assert abs(a - b / ViewerOverlay.ZOOM_STEP) < 1e-9, f"缩放倍数不对：{b} -> {a}"
+    b2, a2 = wheel(120)
+    assert a2 > b2, f"向上滚没有放大：{b2} -> {a2}"
+    assert abs(a2 - b2 * ViewerOverlay.ZOOM_STEP) < 1e-9, f"放大倍数不对：{b2} -> {a2}"
+    # 越界夹取：连续放大不应越过上限
+    for _ in range(60):
+        wheel(-120)
+    for _ in range(200):
+        wheel(120)
+    assert v._scale <= ViewerOverlay.MAX_SCALE + 1e-9, v._scale
+    v.close_overlay()
+    v.close()
+
+
+step("大图滚轮缩放", t_viewer_wheel)
+
 
 from src.ui.pager import PagerBar
 def t_pager():

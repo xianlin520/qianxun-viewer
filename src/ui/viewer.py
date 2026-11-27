@@ -184,7 +184,13 @@ class ViewerOverlay(QWidget):
         if not delta:
             return
         # 统一量纲：一格滚轮 = 一级缩放，与图片墙用同一套换算
-        factor = ZOOM_STEP ** delta
+        #
+        # ZOOM_STEP 是类属性，必须走 self 取。2026-11-27 修复：
+        # 这里原先裸写 ZOOM_STEP，运行时抛 NameError，而 Qt 会吞掉
+        # Python 重写方法里抛出的异常（只往 stderr 打一段 traceback），
+        # 于是滚轮**完全没有反应**，且打包版没有控制台，连那段 traceback
+        # 都看不到。从 v1.6.5 起一直是坏的，六个版本没人发现。
+        factor = self.ZOOM_STEP ** delta
         new_scale = max(self.MIN_SCALE, min(self.MAX_SCALE, self._scale * factor))
         if new_scale == self._scale:
             return
