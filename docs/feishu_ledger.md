@@ -8,6 +8,19 @@
 
 ## 一、版本发布台账
 
+### v1.7.3 · 2026-11-27
+
+- 主题：修复大图滚轮缩放
+- **缺陷**：`wheelEvent` 取缩放倍数时裸写类属性 `ZOOM_STEP`，方法内抛 `NameError`。Qt 吞掉 Python 重写方法里的异常，打包版无控制台，现象是滚轮动了画面不动。从 v1.6.5 起存在，六个版本未发现
+- **修复**：改 `self.ZOOM_STEP`
+- **复现与验证**：真实 `QWheelEvent` 调 `wheelEvent`。修复前抛 NameError，修复后 1.0000 → 0.8696，一格 1.15 倍
+- **回归用例**：`tests/smoke_app.py` 新增「大图滚轮缩放」，并做变异测试确认改回裸写时会红。同批修掉该文件缺 `import traceback` 导致失败信息被掩盖的问题
+- **同类排查**：AST 扫描 `src/` 下裸写本类属性的位置，0 处
+- **exe 版本资源**：`QianXunViewer.spec` 写 PE 版本块，版本号取自 `src/meta.py`，资源管理器可读 1.7.3 / 千寻影集 / 羡林i (Y_XianLin)
+- 产物：exe 54,651,199 字节 / zip 54,508,173 字节
+- 收尾：`dist\QianXunViewer.exe` 由 `scripts/pack.sh` 自动同步，快捷方式无需改动；启动存活、出网日志无新增、`local_only` 保持 1
+- 发布：Release 1375522，tag `v1.7.3`，提交 d2c0094
+
 ### v1.7.2 · 2026-11-16
 
 - 主题：网络抖动的报错改成人话
