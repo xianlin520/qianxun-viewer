@@ -1,0 +1,13 @@
+[
+  {
+    "date": "2026-11-27",
+    "mode": "sweep",
+    "score": 90,
+    "findings": {
+      "critical": 2,
+      "warning": 20,
+      "suggestion": 11
+    },
+    "scope": "src/ + server/src/ + tests/ (full sweep, PR dimension skipped)"
+  }
+]
