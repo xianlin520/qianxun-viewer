@@ -231,7 +231,18 @@ def t_zoom_filter():
     v._scale = 3.0
     ratio = zf.device_ratio(v._scale, v._dpr())
     assert zf.should_smooth(v._filter_mode(), ratio), "平滑模式在 3 倍时被关掉了"
-    assert not zf.needs_resample(v._filter_mode(), ratio), "平滑模式不该重采样"
+    assert not zf.needs_resample(v._filter_mode(), ratio), "平滑模式放大时不该重采样"
+    v.close()
+
+    # 1b) 平滑模式缩小时必须重采样：双线性大倍率缩小会出摩尔纹与阶梯
+    v = build(zf.MODE_SMOOTH)
+    v._scale = 0.3
+    assert zf.needs_resample(v._filter_mode(), 0.3), "平滑档缩小时没有重采样"
+    v._offset = QPointF(0, 0)
+    v._do_resample()
+    _wait(v)
+    qimg = v._resample[0]
+    assert qimg.width() == round(1200 * 0.3 * v._dpr()), "缩小重采样尺寸不对"
     v.close()
 
     # 2) 像素锐利：同样倍率下不平滑，但也不重采样
@@ -256,6 +267,24 @@ def t_zoom_filter():
     assert abs(qimg.devicePixelRatio() - dpr) < 1e-9, "位图没有标记 DPR，会被再放大一次"
     assert abs(pos[0] - (900 - 300) / 2) < 1.5, f"绘制位置不对：{pos[0]}"
     v.close()
+
+    # 3b) 旋转 90 度：宽高互换，仍然重采样
+    v = build(zf.MODE_SMOOTH)
+    v._scale = 0.5
+    v._rotate = 90
+    v._offset = QPointF(0, 0)
+    v._do_resample()
+    _wait(v)
+    qimg = v._resample[0]
+    dpr = v._dpr()
+    assert qimg.width() == round(800 * 0.5 * dpr), f"旋转后宽度应为原图高×缩放：{qimg.width()}"
+    assert qimg.height() == round(1200 * 0.5 * dpr), f"旋转后高度应为原图宽×缩放：{qimg.height()}"
+    v._rotate = 0
+    v.close()
+
+    # 3c) 预缩只在极端倍率启用，且永远是 2 的幂
+    assert zf.prescale_step(0.3) == 1, "0.3 倍不该预缩"
+    assert zf.prescale_step(0.1) == 4, "0.1 倍应预缩 4 倍"
 
     # 4) 占位期：还没解码完时标「预览中」，解码完取消
     v = build(zf.MODE_SMOOTH)

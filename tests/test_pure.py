@@ -324,8 +324,39 @@ class TestZoomFilter(unittest.TestCase):
         self.assertTrue(zf.needs_resample(zf.MODE_QUALITY, 0.5))
         self.assertTrue(zf.needs_resample(zf.MODE_QUALITY, 3.0))
         self.assertFalse(zf.needs_resample(zf.MODE_QUALITY, 1.0))
-        self.assertFalse(zf.needs_resample(zf.MODE_SMOOTH, 0.5))
         self.assertFalse(zf.needs_resample(zf.MODE_PIXEL, 5.0))
+
+    def test_smooth_resamples_when_downscaling(self):
+        """缩小必须重采样：双线性在大倍率缩小时会出摩尔纹与阶梯。"""
+        from src.ui import zoom_filter as zf
+        for ratio in (0.9, 0.5, 0.28, 0.1):
+            self.assertTrue(zf.needs_resample(zf.MODE_SMOOTH, ratio),
+                            f"平滑档在 {ratio} 倍缩小时没有重采样")
+        self.assertFalse(zf.needs_resample(zf.MODE_SMOOTH, 1.0))
+
+    def test_smooth_upscale_stays_cheap(self):
+        """放大时平滑档不重采样：双线性已经够用，省一次后台计算。"""
+        from src.ui import zoom_filter as zf
+        for ratio in (1.2, 2.0, 6.0):
+            self.assertFalse(zf.needs_resample(zf.MODE_SMOOTH, ratio))
+
+    def test_pixel_mode_never_resamples(self):
+        from src.ui import zoom_filter as zf
+        for ratio in (0.2, 0.5, 2.0):
+            self.assertFalse(zf.needs_resample(zf.MODE_PIXEL, ratio))
+
+    def test_prescale_only_for_big_reduction(self):
+        from src.ui import zoom_filter as zf
+        self.assertEqual(zf.prescale_step(1.0), 1)
+        self.assertEqual(zf.prescale_step(0.4), 1)
+        self.assertEqual(zf.prescale_step(0.25), 1)
+        self.assertEqual(zf.prescale_step(0.2), 2)
+        self.assertEqual(zf.prescale_step(0.1), 4)
+        self.assertEqual(zf.prescale_step(0.02), 8)
+        # 永远是 2 的幂，PIL 的 BOX 在这些比例上是整数平均
+        for r in (0.24, 0.12, 0.06, 0.03):
+            step = zf.prescale_step(r)
+            self.assertEqual(step & (step - 1), 0, f"{r} 得到非 2 的幂 {step}")
 
     def test_visible_box_centers_on_image(self):
         """900x700 控件、1200x800 图、0.5 倍：可见区 1800x1400，左上 (-300,-300)。"""
@@ -342,6 +373,57 @@ class TestZoomFilter(unittest.TestCase):
         x0, _, _, _ = zf.visible_source_box(1200, 800, 900, 700, 1.0, 0, 0)
         x1, _, _, _ = zf.visible_source_box(1200, 800, 900, 700, 1.0, 100, 0)
         self.assertAlmostEqual(x1, x0 - 100)
+
+
+    def test_display_size_swaps_when_rotated(self):
+        from src.ui import zoom_filter as zf
+        self.assertEqual(zf.display_size(1200, 800, 0), (1200, 800))
+        self.assertEqual(zf.display_size(1200, 800, 90), (800, 1200))
+        self.assertEqual(zf.display_size(1200, 800, 180), (1200, 800))
+        self.assertEqual(zf.display_size(1200, 800, 270), (800, 1200))
+
+    def test_full_display_maps_to_full_image(self):
+        """整幅可见时，四个角度都应换回整张原图。"""
+        from src.ui import zoom_filter as zf
+        for rot in (0, 90, 180, 270):
+            dw, dh = zf.display_size(1200, 800, rot)
+            got = zf.rotated_to_image_rect((0, 0, dw, dh), 1200, 800, rot)
+            self.assertAlmostEqual(got[0], 0, places=6)
+            self.assertAlmostEqual(got[1], 0, places=6)
+            self.assertAlmostEqual(got[2], 1200, places=6)
+            self.assertAlmostEqual(got[3], 800, places=6)
+
+    def test_rect_mapping_round_trip(self):
+        """原图矩形转显示坐标再转回来，必须还原。"""
+        from src.ui import zoom_filter as zf
+        for rot in (0, 90, 180, 270):
+            box = (200, 150, 400, 300)
+            fwd = zf.image_to_rotated_rect(box, 1200, 800, rot)
+            back = zf.rotated_to_image_rect(fwd, 1200, 800, rot)
+            for a, b in zip(box, back):
+                self.assertAlmostEqual(a, b, places=6)
+
+    def test_plan_rotated_90_swaps_target(self):
+        from src.ui import zoom_filter as zf
+        plan = zf.resample_plan(1200, 800, 900, 700, 0.5, 0, 0, 1.0, 90)
+        self.assertEqual(plan["rotate"], 90)
+        # 1200x800 旋转后是 800x1200，缩到 0.5 即 400x600
+        self.assertEqual(plan["size"], (400, 600))
+        self.assertEqual(plan["src"], (0, 0, 1200, 800))
+        # 显示宽 800 居中于 900 宽的控件
+        self.assertAlmostEqual(plan["pos"][0], 250.0)
+        self.assertAlmostEqual(plan["pos"][1], 50.0)
+
+    def test_plan_rotation_crop_stays_inside_image(self):
+        """放大+旋转时只裁可见区域，且必须落在图内。"""
+        from src.ui import zoom_filter as zf
+        plan = zf.resample_plan(1600, 1200, 700, 600, 1.6, 0, 0, 1.0, 90)
+        x, y, w, h = plan["src"]
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+        self.assertLessEqual(x + w, 1600)
+        self.assertLessEqual(y + h, 1200)
+        self.assertLess(w * h, 1600 * 1200, "只该裁可见区域，不是整张")
 
     def test_resample_plan_clips_to_image(self):
         from src.ui import zoom_filter as zf

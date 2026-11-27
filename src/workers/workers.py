@@ -107,13 +107,18 @@ class ResampleWorker(QRunnable):
     token 原样带回：调用方可能已经滚到别处，靠它判断结果是否过期。
     """
 
-    def __init__(self, path: str, rect, size, token: str, dpr: float):
+    def __init__(self, path: str, rect, size, token: str, dpr: float,
+                 prescale: int = 1, rotate: int = 0):
         super().__init__()
         self.path = path
         self.rect = tuple(rect)        # (x, y, w, h) 原图坐标系
         self.size = tuple(size)        # 目标设备像素尺寸
         self.token = token
         self.dpr = dpr
+        # 大倍率缩小时先做 BOX 平均再 LANCZOS：BOX 是纯平均，比一次
+        # LANCZOS 直接跨 10 倍缩小更抗锯齿，也更快
+        self.prescale = max(1, int(prescale or 1))
+        self.rotate = int(rotate or 0) % 360
         self.signals = ResampleSignals()
 
     def run(self):
@@ -155,6 +160,18 @@ class ResampleWorker(QRunnable):
                 bx1 = max(bx0 + 1, min(im.width, int(round((x + w) / k))))
                 by1 = max(by0 + 1, min(im.height, int(round((y + h) / k))))
                 im = im.crop((bx0, by0, bx1, by1))
+                # 位图要按显示方向摆好：Qt 的 rotate 是顺时针，
+                # PIL 的 ROTATE_* 是逆时针，所以 90 度对应 ROTATE_270。
+                if self.rotate:
+                    if self.rotate == 90:
+                        im = im.transpose(Image.Transpose.ROTATE_270)
+                    elif self.rotate == 180:
+                        im = im.transpose(Image.Transpose.ROTATE_180)
+                    elif self.rotate == 270:
+                        im = im.transpose(Image.Transpose.ROTATE_90)
+                if self.prescale > 1:
+                    # BOX 平均，整数倍，没有相位误差
+                    im = im.reduce(self.prescale)
                 im = im.resize((tw, th), Image.Resampling.LANCZOS)
                 raw = im.tobytes("raw", "RGB")
             qimg = QImage(raw, tw, th, tw * 3,

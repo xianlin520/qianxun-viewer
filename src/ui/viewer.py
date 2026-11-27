@@ -229,21 +229,23 @@ class ViewerOverlay(QWidget):
 
     def _resample_plan_now(self):
         """按当前状态算重采样方案；不满足条件返回 None。"""
-        if self._pix.isNull() or self._rotate % 360 != 0:
-            # 旋转后要重算坐标，收益不抵复杂度，走直接绘制
+        if self._pix.isNull():
             return None
         mode = self._filter_mode()
         ratio = zoom_filter.device_ratio(self._scale, self._dpr())
         if not zoom_filter.needs_resample(mode, ratio):
             return None
+        rotate = int(self._rotate or 0) % 360
         plan = zoom_filter.resample_plan(
             self._pix.width(), self._pix.height(), self.width(), self.height(),
-            self._scale, self._offset.x(), self._offset.y(), self._dpr())
+            self._scale, self._offset.x(), self._offset.y(), self._dpr(),
+            rotate=rotate)
         if plan is None:
             return None
         key = (self._current_path(), round(self._scale, 4),
                round(self._offset.x(), 1), round(self._offset.y(), 1),
-               self.width(), self.height(), plan["src"], plan["size"])
+               self.width(), self.height(), plan["src"], plan["size"],
+               plan.get("rotate", 0))
         return key, plan
 
     def _schedule_resample(self) -> None:
@@ -273,8 +275,11 @@ class ViewerOverlay(QWidget):
         if token == self._resample_pending:
             return                        # 同一份已经在算
         from ..workers.workers import ResampleWorker
+        ratio = zoom_filter.device_ratio(self._scale, self._dpr())
         worker = ResampleWorker(self._current_path(), plan["src"], plan["size"],
-                                token, self._dpr())
+                                token, self._dpr(),
+                                prescale=zoom_filter.prescale_step(ratio),
+                                rotate=plan.get("rotate", 0))
         self._resample_jobs[token] = (key, plan["pos"])
         self._resample_pending = token
         self._resample_workers.add(worker)
